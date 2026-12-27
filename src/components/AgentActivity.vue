@@ -1,4 +1,6 @@
 <script setup lang="ts">
+// Only windows that render chat activity need KaTeX styles and fonts.
+import "katex/dist/katex.min.css";
 import { computed, onBeforeUnmount, ref, watch, type Component } from "vue";
 import {
   ChevronRight, Clock, FileText, Globe, Info, ListChecks, LoaderCircle,

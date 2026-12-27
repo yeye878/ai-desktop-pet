@@ -109,6 +109,16 @@ npm run build
 
 The combined verification command runs all configured Node unit suites and the custom pixel background checks. It does not launch Tauri, local CLI agents, or a browser, and it does not require API credentials. Use the individual browser and backend verification commands for those integration paths.
 
+The seven desktop window views are loaded separately at startup. To verify that the always-on pet is not coupled to the dashboard and chat bundles, run:
+
+```bash
+npm run build -- --manifest
+npm run verify:window-bundles
+```
+
+This reports estimated startup JavaScript and CSS bytes from the production import graph, not measured WebView latency.
+
+
 ## Repository Hygiene
 
 Generated outputs such as `node_modules/`, `dist/`, `desktop-release/`, `src-tauri/target/`, bundled runtime resources, logs, temporary review files, and local lab artifacts are ignored.

@@ -1,12 +1,6 @@
 <script setup lang="ts">
-import Dashboard from "./components/Dashboard.vue";
-import PetCanvas from "./components/PetCanvas.vue";
-import ChatBubble from "./components/ChatBubble.vue";
-import ContextMenu from "./components/ContextMenu.vue";
-import Settings from "./components/Settings.vue";
-import ToolConfirmPanel from "./components/ToolConfirmPanel.vue";
-import VoicePanel from "./components/VoicePanel.vue";
-import { onMounted, onUnmounted, ref, watch } from "vue";
+import { onMounted, onUnmounted, ref, watch, type Component } from "vue";
+import type { AppWindowLabel } from "./services/windowView";
 import { invoke } from "@tauri-apps/api/core";
 import { LogicalPosition, LogicalSize } from "@tauri-apps/api/dpi";
 import { listen } from "@tauri-apps/api/event";
@@ -28,7 +22,6 @@ import { isPetCanvasPoint } from "./services/petHitTest";
 import { PET_CHARACTER_SETTING_KEY, resolvePetCharacterId } from "./services/petCharacters";
 import { subscribePendingInteraction, type AskUserPayload } from "./services/pendingInteractions";
 
-type AppWindowLabel = "main" | "pet" | "chat" | "context-menu" | "settings" | "voice" | "tool-confirm";
 type PanelLabel = Exclude<AppWindowLabel, "main" | "pet">;
 type WindowHandle = ReturnType<typeof getCurrentWindow> | WebviewWindow;
 type ToolConfirmPayload = {
@@ -50,24 +43,10 @@ const PANEL_SPECS: Record<PanelLabel, { width: number; height: number; title: st
   voice: { width: 430, height: 520, title: "AI Desktop Pet Voice" },
 };
 const VOICE_SETTINGS_KEY = "voice_settings";
-const APP_WINDOW_LABELS = new Set<AppWindowLabel>([
-  "main",
-  "pet",
-  "chat",
-  "context-menu",
-  "settings",
-  "voice",
-  "tool-confirm",
-]);
-
-const urlParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
-const queryWindow = urlParams?.get("window") as AppWindowLabel | null;
+// main.ts resolves the window and loads its view before mounting, preserving
+// the normal synchronous parent/child mount order.
+const { windowLabel: currentLabel, windowView } = defineProps<{ windowLabel: AppWindowLabel; windowView: Component }>();
 const currentWindow = getCurrentWindow();
-const currentLabel: AppWindowLabel = queryWindow && APP_WINDOW_LABELS.has(queryWindow)
-  ? queryWindow
-  : (APP_WINDOW_LABELS.has(currentWindow.label as AppWindowLabel)
-    ? (currentWindow.label as AppWindowLabel)
-    : "main");
 const petStore = usePetStore();
 const isDraggingPet = ref(false);
 let cursorHitTestTimer: ReturnType<typeof setInterval> | null = null;
@@ -598,43 +577,50 @@ onUnmounted(() => {
 <template>
   <div :class="['window-root', `window-${currentLabel}`]">
     <!-- Dashboard 控制台 (main 窗口) -->
-    <Dashboard
+    <component
+      :is="windowView"
       v-if="currentLabel === 'main'"
       @open-pet="openPetWindow"
       @close-pet="closePetWindow"
     />
 
     <!-- 桌宠本体 (pet 子窗口) -->
-    <PetCanvas
+    <component
+      :is="windowView"
       v-else-if="currentLabel === 'pet'"
       @click="toggleChat"
       @contextmenu="openContextMenu"
       @dragging="setPetDragging"
     />
 
-    <ChatBubble
+    <component
+      :is="windowView"
       v-else-if="currentLabel === 'chat'"
       @close="closeCurrentWindow"
     />
 
-    <ContextMenu
+    <component
+      :is="windowView"
       v-else-if="currentLabel === 'context-menu'"
       @close="closeCurrentWindow"
       @open-settings="openSettingsPanel"
       @open-dashboard="openDashboard"
     />
 
-    <Settings
+    <component
+      :is="windowView"
       v-else-if="currentLabel === 'settings'"
       @close="closeCurrentWindow"
     />
 
-    <VoicePanel
+    <component
+      :is="windowView"
       v-else-if="currentLabel === 'voice'"
       @close="closeCurrentWindow"
     />
 
-    <ToolConfirmPanel
+    <component
+      :is="windowView"
       v-else-if="currentLabel === 'tool-confirm'"
       @close="closeCurrentWindow"
     />
