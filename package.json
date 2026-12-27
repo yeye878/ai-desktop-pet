@@ -9,6 +9,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "verify:frame-pacing": "node --test scripts/verify-frame-pacing.cjs",
     "verify:pet-media": "node --test scripts/verify-pet-media.cjs",
     "verify:pet-interaction": "node --test scripts/verify-pet-interaction.cjs",
     "verify:window-bundles": "node scripts/verify-window-bundles.cjs",

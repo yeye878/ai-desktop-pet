@@ -16,6 +16,7 @@ import { parsePixelPetManifest, type PixelPetManifest } from "../services/custom
 import { isPetCanvasPoint } from "../services/petHitTest";
 import { createCoalescedTask } from "../services/coalescedTask";
 import { clearNearWhiteEdges } from "../services/petVideoPixels";
+import { createFramePacer } from "../services/framePacer";
 
 const emit = defineEmits<{
   click: [];
@@ -42,6 +43,7 @@ const displayScale = computed(() => Math.max(0.1, props.scale ?? 1));
 const isLive = computed(() => !props.preview || props.live);
 let frameCount = 0;
 let animationFrameId: number | null = null;
+const framePacer = createFramePacer(60);
 let disposed = false;
 let mouseDownScreen = { x: 0, y: 0 };
 let winPosAtDown: { x: number; y: number } | null = null;
@@ -400,6 +402,7 @@ function playDaimaoVideo(video: HTMLVideoElement) {
 }
 
 function onMediaVisibilityChange() {
+  framePacer.reset();
   if (document.hidden) pauseDaimaoVideo();
 }
 
@@ -1738,16 +1741,18 @@ function roundRect(
   ctx.closePath();
 }
 
-function animate() {
+function animate(timestamp = performance.now()) {
   animationFrameId = null;
   if (disposed) return;
   const canvas = canvasRef.value;
   if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-
-  frameCount++;
-  draw(ctx);
+  if (!document.hidden && framePacer.shouldDraw(timestamp)) {
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      frameCount++;
+      draw(ctx);
+    }
+  }
   animationFrameId = requestAnimationFrame(animate);
 }
 

@@ -1,17 +1,23 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, watch } from 'vue';
 import { usePetStore } from '../stores/pet';
+import { createFramePacer } from '../services/framePacer';
 
 const props = defineProps<{ mode: string; customImage?: string }>();
 const petStore = usePetStore();
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 let ctx: CanvasRenderingContext2D | null = null;
-let W = 0, H = 0, animId = 0;
+let W = 0, H = 0, animId: number | null = null;
+let lastDpr = 0;
+let disposed = false;
+const framePacer = createFramePacer(60);
 let mx = -999, my = -999;
 let particles: any[] = [];
 let ripples: any[] = [];
 let trail: { x: number; y: number; t: number }[] = [];
 let customImg: HTMLImageElement | null = null;
+let pendingImage: HTMLImageElement | null = null;
+let imageVersion = 0;
 let ro: ResizeObserver | null = null;
 
 // Scifi state
@@ -655,13 +661,20 @@ function draw() {
   }
 }
 
-function animate() { update(); draw(); animId = requestAnimationFrame(animate); }
+function animate(timestamp: number) {
+  animId = null;
+  if (disposed) return;
+  if (!document.hidden && framePacer.shouldDraw(timestamp)) { update(); draw(); }
+  animId = requestAnimationFrame(animate);
+}
 
 function resize() {
   const el = canvasRef.value?.parentElement;
   if (!el || !canvasRef.value) return;
   const dpr = window.devicePixelRatio || 1;
-  W = el.clientWidth; H = el.clientHeight;
+  const width = el.clientWidth, height = el.clientHeight;
+  if (width <= 0 || height <= 0 || (width === W && height === H && dpr === lastDpr)) return;
+  W = width; H = height; lastDpr = dpr;
   canvasRef.value.width = W * dpr; canvasRef.value.height = H * dpr;
   canvasRef.value.style.width = W + 'px'; canvasRef.value.style.height = H + 'px';
   ctx = canvasRef.value.getContext('2d'); if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -670,7 +683,11 @@ function resize() {
 
 function onMouseMove(x: number, y: number) {
   mx = x; my = y;
-  if (props.mode === 'cute') trail.push({ x, y, t: 1 });
+  if (props.mode === 'cute') {
+    trail.push({ x, y, t: 1 });
+    // High-frequency mouse devices can deliver many events between frames.
+    if (trail.length > 128) trail.splice(0, trail.length - 128);
+  }
   if (props.mode === 'custom') { if (Math.random() < 0.15) addRipple(x, y); }
 }
 
@@ -746,25 +763,49 @@ function onClick(x: number, y: number) {
 defineExpose({ onMouseMove, onClick, clearPointer, resize });
 
 watch(() => props.mode, () => { if (W > 0) initParticles(); });
-watch(() => props.customImage, (src) => {
+function loadCustomImage(src: string | undefined) {
+  const version = ++imageVersion;
+  if (pendingImage) {
+    pendingImage.onload = null;
+    pendingImage.onerror = null;
+    pendingImage = null;
+  }
   if (!src) { customImg = null; return; }
-  const img = new Image(); img.onload = () => { customImg = img; }; img.src = src;
-});
+  const img = new Image();
+  pendingImage = img;
+  img.onload = () => {
+    if (disposed || version !== imageVersion) return;
+    customImg = img;
+    pendingImage = null;
+  };
+  img.onerror = () => {
+    if (disposed || version !== imageVersion) return;
+    customImg = null;
+    pendingImage = null;
+  };
+  img.src = src;
+}
+watch(() => props.customImage, loadCustomImage);
+
+function resetFrameClock() { framePacer.reset(); }
 
 onMounted(() => {
   resize();
-  if (props.customImage) {
-    const img = new Image(); img.onload = () => { customImg = img; }; img.src = props.customImage;
-  }
+  loadCustomImage(props.customImage);
+  document.addEventListener('visibilitychange', resetFrameClock);
   animId = requestAnimationFrame(animate);
   ro = new ResizeObserver(resize);
   if (canvasRef.value?.parentElement) ro.observe(canvasRef.value.parentElement);
 });
 
 onBeforeUnmount(() => {
-  if (animId) cancelAnimationFrame(animId);
+  disposed = true;
+  if (animId !== null) cancelAnimationFrame(animId);
   ro?.disconnect();
+  document.removeEventListener('visibilitychange', resetFrameClock);
+  loadCustomImage(undefined);
 });
+
 </script>
 
 <template>

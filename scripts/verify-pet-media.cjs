@@ -61,7 +61,7 @@ test('video play requests are deduplicated, suspended and released', async () =>
   const media=petFunctions(['playDaimaoVideo','pauseDaimaoVideo','onMediaVisibilityChange'],
     'let daimaoVideo=video, daimaoVideoCanvas={}, daimaoPlayVersion=0, daimaoPlayPending=false, daimaoPlayFailed=false, disposed=false;',
     'Object.assign(exports,{playDaimaoVideo,pauseDaimaoVideo,onMediaVisibilityChange});',
-    {video,document});
+    {video,document,framePacer:{reset(){}}});
   media.playDaimaoVideo(video);
   media.playDaimaoVideo(video);
   assert.equal(plays,1);
