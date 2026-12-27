@@ -19,6 +19,7 @@ import {
   setActiveCustomPixelPetAsset,
 } from "./services/customPixelPetAssets";
 import { isPetCanvasPoint } from "./services/petHitTest";
+import { createCoalescedTask } from "./services/coalescedTask";
 import { PET_CHARACTER_SETTING_KEY, resolvePetCharacterId } from "./services/petCharacters";
 import { subscribePendingInteraction, type AskUserPayload } from "./services/pendingInteractions";
 
@@ -451,12 +452,16 @@ async function updatePetWindowHitTest() {
   const [cursor, position] = await Promise.all([cursorPosition(), currentWindow.outerPosition()]);
   const px = (cursor.x - position.x) / scale;
   const py = (cursor.y - position.y) / scale;
-  await setPetWindowIgnoresCursorEvents(!isPetBodyPoint(px, py));
+  // The drag may have started while the cursor/window IPC was in flight.
+  await setPetWindowIgnoresCursorEvents(!isDraggingPet.value && !isPetBodyPoint(px, py));
 }
+
+const hitTestPolling = createCoalescedTask(updatePetWindowHitTest);
+const panelRepositioning = createCoalescedTask(repositionOpenPanels);
 
 function setPetDragging(dragging: boolean) {
   isDraggingPet.value = dragging;
-  updatePetWindowHitTest();
+  hitTestPolling.request();
 }
 
 // === 桌宠窗口管理 (从 Dashboard 触发) ===
@@ -529,10 +534,10 @@ onMounted(async () => {
     });
 
     unlistenMoved = await currentWindow.onMoved(() => {
-      repositionOpenPanels();
+      panelRepositioning.request();
     });
-    updatePetWindowHitTest();
-    cursorHitTestTimer = setInterval(updatePetWindowHitTest, 50);
+    hitTestPolling.request();
+    cursorHitTestTimer = setInterval(hitTestPolling.request, 50);
   }
 
   // Main (Dashboard) window: voice shortcut registration
@@ -569,7 +574,9 @@ onUnmounted(() => {
     void unregisterVoiceShortcut();
   }
   if (currentLabel === "pet") {
-    setPetWindowIgnoresCursorEvents(false);
+    void panelRepositioning.stop();
+    // Drain any native click-through write before restoring pointer input.
+    void hitTestPolling.stop().then(() => setPetWindowIgnoresCursorEvents(false));
   }
 });
 </script>

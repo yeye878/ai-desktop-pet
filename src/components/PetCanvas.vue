@@ -40,7 +40,9 @@ const displayScale = computed(() => Math.max(0.1, props.scale ?? 1));
 const isLive = computed(() => !props.preview || props.live);
 let frameCount = 0;
 let mouseDownScreen = { x: 0, y: 0 };
-let winPosAtDown = { x: 0, y: 0 };
+let winPosAtDown: { x: number; y: number } | null = null;
+let dragVersion = 0;
+let lastDragDelta = { x: 0, y: 0 };
 let dragStarted = false;
 let dragFromCanvas = false;
 let previewPressed = false; // 预览实例：按下发生在桌宠身上，松开时才算一次"摸摸"
@@ -1766,6 +1768,9 @@ async function onMouseDown(e: MouseEvent) {
     return;
   }
   dragFromCanvas = true;
+  const version = ++dragVersion;
+  winPosAtDown = null;
+  lastDragDelta = { x: 0, y: 0 };
   emit("dragging", true);
   mouseDownScreen = { x: e.screenX, y: e.screenY };
   dragStarted = false;
@@ -1775,8 +1780,13 @@ async function onMouseDown(e: MouseEvent) {
   }, 500);
   const win = getCurrentWindow();
   const scale = window.devicePixelRatio || 1;
-  const pos = await win.outerPosition();
-  winPosAtDown = { x: pos.x / scale, y: pos.y / scale };
+  try {
+    const pos = await win.outerPosition();
+    // IPC can finish after the pointer has moved, released, or begun a new drag.
+    if (version !== dragVersion || !dragFromCanvas) return;
+    winPosAtDown = { x: pos.x / scale, y: pos.y / scale };
+    applyDragPosition();
+  } catch { /* Ignore a transient native-window read failure instead of using an old origin. */ }
 }
 
 function onMouseMove(e: MouseEvent) {
@@ -1793,16 +1803,20 @@ function onMouseMove(e: MouseEvent) {
   if (!dragFromCanvas || e.buttons !== 1) return;
   const dx = e.screenX - mouseDownScreen.x;
   const dy = e.screenY - mouseDownScreen.y;
+  lastDragDelta = { x: dx, y: dy };
   if (!dragStarted && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
     dragStarted = true;
     // 真正拖动起来才切 dragging，避免"按下没动"也被当成拖拽
     setDraggingState(true);
   }
-  if (dragStarted) {
-    getCurrentWindow().setPosition(
-      new LogicalPosition(winPosAtDown.x + dx, winPosAtDown.y + dy),
-    );
-  }
+  applyDragPosition();
+}
+
+function applyDragPosition() {
+  if (!dragFromCanvas || !dragStarted || !winPosAtDown) return;
+  void getCurrentWindow().setPosition(new LogicalPosition(
+    winPosAtDown.x + lastDragDelta.x, winPosAtDown.y + lastDragDelta.y,
+  )).catch(() => {});
 }
 
 function onMouseUp(e: MouseEvent) {
@@ -1822,13 +1836,16 @@ function onMouseUp(e: MouseEvent) {
     return;
   }
   if (!dragFromCanvas || e.button !== 0) return;
+  const wasDragging = dragStarted;
   dragFromCanvas = false;
+  ++dragVersion;
+  winPosAtDown = null;
   emit("dragging", false);
-  if (dragStarted) setDraggingState(false);
+  if (wasDragging) setDraggingState(false);
   dragStarted = false;
   if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
   squashAmt = 1;
-  if (!dragStarted) {
+  if (!wasDragging) {
     // Q弹起跳 + 粒子爆发
     bounceVy = -7.5;
     bounceOffset = 0;
@@ -1937,6 +1954,10 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  ++dragVersion;
+  dragFromCanvas = false;
+  winPosAtDown = null;
+  if (longPressTimer) clearTimeout(longPressTimer);
   window.removeEventListener("mousemove", onMouseMove);
   window.removeEventListener("mouseup", onMouseUp);
   if (unlistenDragDrop) unlistenDragDrop();
