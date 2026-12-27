@@ -34,8 +34,9 @@ function fixture(options = {}) {
       if (cmd === 'send_to_ai' && options.send) return options.send(args);
     } },
     '@tauri-apps/api/event': { listen: async (event, handler) => {
+      if (options.listen) await options.listen(event);
       handlers.set(event, handler);
-      return () => handlers.delete(event);
+      return () => { if (handlers.get(event) === handler) handlers.delete(event); };
     } },
     './sessions': {
       SLOT_DEFAULT_AGENT: { claude: 'builtin-claude', codex: 'builtin-codex', dsh: 'builtin-dsh' },
@@ -50,7 +51,7 @@ function fixture(options = {}) {
   setActivePinia(pinia);
   const store = load('src/stores/sessionRuntime.ts', mocks).useSessionRuntimeStore(pinia);
   const emit = (event, payload) => { assert.ok(handlers.has(event), event); handlers.get(event)({ payload }); };
-  return { store, emit, calls };
+  return { store, emit, calls, handlers };
 }
 
 const thinking = (emit, id, text = '定位代码入口') => emit('ai-thinking', { session_id: id, text });
@@ -216,4 +217,78 @@ test('独立窗口发送消息按槽位锁定内置智能体，不受历史串�
   assert.ok(sendCall, '必须触发 send_to_ai');
   assert.equal(sendCall.args.targetAgentId, 'builtin-claude');
   assert.equal(sendCall.args.collaborationEnabled, false);
+});
+
+test('旧发送请求在下一回合开始后失败，不能覆盖新的运行状态', async () => {
+  const pending=[];
+  const {store,emit}=fixture({send:()=>new Promise((resolve,reject)=>pending.push({resolve,reject}))});
+  await store.start();
+  const old=store.send('claude','first');
+  emit('ai-finished',{session_id:'claude',text:'first completed'});
+  const next=store.send('claude','second');
+  thinking(emit,'claude','second thinking');
+  pending[0].reject(Error('old failure'));
+  await old;
+  const runtime=store.peek('claude');
+  assert.equal(runtime.turn.loading,true);
+  assert.equal(runtime.turn.thinking,'second thinking');
+  assert.ok(!runtime.messages.some(m=>m.content.includes('old failure')));
+  pending[1].resolve();
+  await next;
+});
+
+test('迟到的 orchestrated 返回不清空下一回合轨迹', async () => {
+  const pending=[];
+  const {store,emit}=fixture({send:()=>new Promise(resolve=>pending.push(resolve))});
+  await store.start();
+  const old=store.send('main-a','first');
+  emit('ai-finished',{session_id:'main-a',text:'done'});
+  const next=store.send('main-a','second');
+  thinking(emit,'main-a','second thinking');
+  pending[0]({orchestrated:true});
+  await old;
+  assert.equal(store.peek('main-a').turn.loading,true);
+  assert.equal(store.peek('main-a').turn.thinking,'second thinking');
+  pending[1]();
+  await next;
+});
+
+test('删除会话后迟到的发送失败、最终回复与授权事件都不能复活它',async()=>{
+  let reject;
+  const {store,emit}=fixture({send:()=>new Promise((_,r)=>{reject=r;})});
+  await store.start();
+  const sending=store.send('claude','old');
+  store.remove('claude');
+  reject(Error('late')); await sending;
+  emit('ai-finished',{session_id:'claude',text:'late'});
+  emit('ai-tool-confirm',{session_id:'claude',id:'late-confirm'});
+  assert.equal(store.peek('claude'),undefined);
+});
+
+test('会话运行时并发 start 等待完整监听注册，stop 释放迟到监听',async()=>{
+  let unblock;
+  const {store,handlers}=fixture({listen:event=>event==='ai-started'
+    ? new Promise(resolve=>{unblock=resolve;}) : Promise.resolve()});
+  const a=store.start();
+  let ready=false;
+  const b=store.start().then(()=>{ready=true;});
+  await new Promise(setImmediate);
+  assert.equal(ready,false);
+  store.stop();
+  unblock();
+  await Promise.all([a,b]);
+  assert.equal(handlers.size,0);
+});
+
+test('监听注册失败时释放已注册的部分，后续可以重试',async()=>{
+  let fail=true;
+  const {store,handlers}=fixture({listen:async event=>{
+    if(fail&&event==='ai-thinking'){fail=false;throw Error('listen failed');}
+  }});
+  await assert.rejects(store.start(),/listen failed/);
+  assert.equal(handlers.size,0);
+  await store.start();
+  assert.ok(handlers.has('ai-finished'));
+  store.stop();
+  assert.equal(handlers.size,0);
 });

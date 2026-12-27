@@ -6,7 +6,7 @@
 import { defineStore } from "pinia";
 import { reactive } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen, type UnlistenFn, type Event as TauriEvent } from "@tauri-apps/api/event";
 import { createAgentActivity, legacyActivity, type AgentActivityItem } from "../services/agentActivity";
 import { restoreActivityPresentation, saveActivityPresentation } from "../services/agentActivityCache";
 import type { Message, MessageAgent, ToolEventItem, AiFinishedPayload } from "./chat";
@@ -82,6 +82,10 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
   const runtimes = reactive<Record<string, SessionRuntime>>({});
   let listeners: UnlistenFn[] = [];
   let started = false;
+  let startPromise: Promise<void> | null = null;
+  let listenerEpoch = 0;
+  const sendRuns = new Map<string, symbol>();
+  const removedSessions = new Set<string>();
   const loads = new Map<string, Promise<void>>();
   const turnRevisions = new Map<string, number>();
   function touch(sessionId: string) {
@@ -110,13 +114,18 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
   }
 
   function remove(sessionId: string) {
+    // IDs are unique per session. Remember deleted IDs so late native events
+    // cannot recreate their history or pending permissions.
+    removedSessions.add(sessionId);
+    if (removedSessions.size > 2048) removedSessions.delete(removedSessions.values().next().value!);
+    sendRuns.delete(sessionId);
     delete runtimes[sessionId];
     loads.delete(sessionId);
     turnRevisions.delete(sessionId);
   }
 
   function load(sessionId: string, force = false): Promise<void> {
-    if (!sessionId) return Promise.resolve();
+    if (!sessionId || removedSessions.has(sessionId)) return Promise.resolve();
     const pending = loads.get(sessionId);
     if (pending) return pending;
     const runtime = ensure(sessionId);
@@ -161,7 +170,7 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
 
   async function send(sessionId: string, text: string, files: PendingFile[] = [], quote?: QuotedMessage): Promise<void> {
     const content = text.trim();
-    if ((!content && !files.length && !quote) || !sessionId || files.some((file) => file.status !== "ready")) return;
+    if ((!content && !files.length && !quote) || !sessionId || removedSessions.has(sessionId) || files.some((file) => file.status !== "ready")) return;
     const runtime = ensure(sessionId);
     if (runtime.turn.loading) return;
     const sessions = useSessionsStore();
@@ -185,6 +194,9 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
     runtime.collaborationRunId = "";
     runtime.collaborationTurns.clear();
     touch(sessionId);
+    const sendToken = Symbol();
+    sendRuns.set(sessionId, sendToken);
+    const isCurrentSend = () => peek(sessionId) === runtime && sendRuns.get(sessionId) === sendToken;
     const isAgent = session.slot !== "main";
     const fixedAgentId = isAgent
       ? SLOT_DEFAULT_AGENT?.[session.slot as Exclude<ChatSlot, "main">] || session.agent_id || undefined
@@ -201,14 +213,16 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
         targetAgentId: fixedAgentId,
         model: session.model || "",
       });
-      if (result?.orchestrated) {
+      if (isCurrentSend() && result?.orchestrated) {
         runtime.turn.loading = false;
         runtime.turn.thinking = "";
         runtime.turn.streamingAnswer = "";
         runtime.turn.activity.reset();
       }
     } catch (error) {
-      settle(sessionId, "出错了: " + String(error), { reason: "failed" });
+      if (isCurrentSend()) settle(sessionId, "出错了: " + String(error), { reason: "failed" });
+    } finally {
+      if (sendRuns.get(sessionId) === sendToken) sendRuns.delete(sessionId);
     }
     sessions.scheduleReload();
   }
@@ -218,6 +232,8 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
     content: string,
     options: { thinking?: string; agent?: MessageAgent | null; reason?: "completed" | "failed" | "aborted" } = {},
   ) {
+    if (removedSessions.has(sessionId)) return;
+    sendRuns.delete(sessionId);
     const runtime = ensure(sessionId);
     touch(sessionId);
     const turn = runtime.turn;
@@ -272,20 +288,46 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
   }
 
   /** 全局事件入口：只在首个窗格使用时注册，按 session_id 路由。 */
-  async function start(): Promise<void> {
-    if (started) return;
-    started = true;
+  function start(): Promise<void> {
+    if (started) return Promise.resolve();
+    if (startPromise) return startPromise;
+    const epoch = ++listenerEpoch;
+    const request = registerListeners(epoch).then(() => {
+      if (epoch === listenerEpoch) started = true;
+    }).catch(error => {
+      if (epoch === listenerEpoch) {
+        listenerEpoch++;
+        listeners.splice(0).forEach(unlisten => unlisten());
+        started = false;
+      }
+      throw error;
+    }).finally(() => {
+      if (startPromise === request) startPromise = null;
+    });
+    startPromise = request;
+    return request;
+  }
+
+  async function registerListeners(epoch: number): Promise<void> {
+    const subscribe = async <T>(event: string, callback: (event: TauriEvent<T>) => void) => {
+      if (epoch !== listenerEpoch) return;
+      const unlisten = await listen<T>(event, payload => {
+        if (epoch === listenerEpoch) callback(payload);
+      });
+      if (epoch !== listenerEpoch) unlisten();
+      else listeners.push(unlisten);
+    };
     const route = (sessionId: string | undefined | null): SessionRuntime | null => {
       const id = sessionId || useSessionsStore().activeMainId;
-      if (!id) return null;
+      if (!id || removedSessions.has(id)) return null;
       touch(id);
       return ensure(id);
     };
-    listeners.push(await listen<{ session_id?: string; text?: string }>("ai-started", ({ payload }) => {
+    await subscribe<{ session_id?: string; text?: string }>("ai-started", ({ payload }) => {
       const runtime = route(payload?.session_id);
       if (runtime) runtime.turn.loading = true;
-    }));
-    listeners.push(await listen<{ session_id?: string; text?: string } | string>("ai-thinking", ({ payload }) => {
+    });
+    await subscribe<{ session_id?: string; text?: string } | string>("ai-thinking", ({ payload }) => {
       const sessionId = typeof payload === "string" ? undefined : payload?.session_id;
       const text = typeof payload === "string" ? payload : payload?.text || "";
       const runtime = route(sessionId);
@@ -293,15 +335,15 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
       runtime.turn.loading = true;
       runtime.turn.thinking += text;
       runtime.turn.activity.appendThinking(text);
-    }));
-    listeners.push(await listen<{ session_id?: string; text?: string }>("ai-answer-delta", ({ payload }) => {
+    });
+    await subscribe<{ session_id?: string; text?: string }>("ai-answer-delta", ({ payload }) => {
       const runtime = route(payload?.session_id);
       if (!runtime || !payload?.text) return;
       runtime.turn.loading = true;
       runtime.turn.streamingAnswer += payload.text;
       runtime.turn.activity.appendText(payload.text);
-    }));
-    listeners.push(await listen<ToolEventItem & { session_id?: string }>("ai-tool-event", ({ payload }) => {
+    });
+    await subscribe<ToolEventItem & { session_id?: string }>("ai-tool-event", ({ payload }) => {
       const runtime = route(payload?.session_id);
       if (!runtime) return;
       runtime.turn.loading = true;
@@ -310,8 +352,8 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
       if (index >= 0) runtime.turn.toolEvents[index] = { ...runtime.turn.toolEvents[index], ...tool };
       else runtime.turn.toolEvents.push(tool);
       runtime.turn.activity.upsertTool(tool);
-    }));
-    listeners.push(await listen<AiFinishedPayload & { session_id?: string }>("ai-finished", ({ payload }) => {
+    });
+    await subscribe<AiFinishedPayload & { session_id?: string }>("ai-finished", ({ payload }) => {
       const runtime = route(payload?.session_id);
       if (!runtime) return;
       settle(runtime.sessionId, payload.text || "", {
@@ -320,8 +362,8 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
         reason: "completed",
       });
       useSessionsStore().scheduleReload();
-    }));
-    listeners.push(await listen<{ session_id?: string; message?: string; aborted?: boolean; thinking?: string }>("ai-error", ({ payload }) => {
+    });
+    await subscribe<{ session_id?: string; message?: string; aborted?: boolean; thinking?: string }>("ai-error", ({ payload }) => {
       const runtime = route(payload?.session_id);
       if (!runtime) return;
       const turn = runtime.turn;
@@ -334,28 +376,28 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
         reason: payload.aborted ? "aborted" : "failed",
       });
       useSessionsStore().scheduleReload();
-    }));
-    listeners.push(await listen<ToolConfirmPayload>("ai-tool-confirm", ({ payload }) => {
-      if (!payload?.session_id) return;
+    });
+    await subscribe<ToolConfirmPayload>("ai-tool-confirm", ({ payload }) => {
+      if (!payload?.session_id || removedSessions.has(payload.session_id)) return;
       ensure(payload.session_id).pendingConfirm = payload;
-    }));
-    listeners.push(await listen<{ id: string }>("ai-tool-confirm-resolved", ({ payload }) => {
+    });
+    await subscribe<{ id: string }>("ai-tool-confirm-resolved", ({ payload }) => {
       for (const runtime of Object.values(runtimes)) {
         if (runtime.pendingConfirm?.id === payload.id) runtime.pendingConfirm = null;
       }
-    }));
-    listeners.push(await listen<AskUserPayload>("ai-ask-user", ({ payload }) => {
-      if (!payload?.session_id) return;
+    });
+    await subscribe<AskUserPayload>("ai-ask-user", ({ payload }) => {
+      if (!payload?.session_id || removedSessions.has(payload.session_id)) return;
       ensure(payload.session_id).pendingQuestion = payload;
-    }));
-    listeners.push(await listen<{ id: string }>("ai-ask-user-resolved", ({ payload }) => {
+    });
+    await subscribe<{ id: string }>("ai-ask-user-resolved", ({ payload }) => {
       for (const runtime of Object.values(runtimes)) {
         if (runtime.pendingQuestion?.id === payload.id) runtime.pendingQuestion = null;
       }
-    }));
+    });
     // 其它视图（单窗格 / 聊天子窗口）发出的用户消息与定时任务系统消息；
     // 发送方自己已乐观插入，按最后一条消息去重，避免重复。
-    listeners.push(await listen<{
+    await subscribe<{
       session_id?: string;
       role?: string;
       content?: string;
@@ -406,14 +448,15 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
       }
       runtime.messages.push(message);
       if (role === "user") {
+        sendRuns.delete(runtime.sessionId);
         runtime.turn.loading = true;
         runtime.turn.thinking = "";
         runtime.turn.streamingAnswer = "";
         runtime.turn.toolEvents = [];
         runtime.turn.activity.reset();
       }
-    }));
-    listeners.push(await listen<CollaborationState & { session_id?: string }>("collaboration-state", ({ payload }) => {
+    });
+    await subscribe<CollaborationState & { session_id?: string }>("collaboration-state", ({ payload }) => {
       const runtime = route(payload?.session_id);
       if (!runtime) return;
       if (runtime.collaborationRunId !== payload.run_id) {
@@ -425,14 +468,15 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
       runtime.collaboration = payload;
       runtime.turn.loading = payload.status === "running";
       if (payload.status !== "running") {
+        sendRuns.delete(runtime.sessionId);
         runtime.turn.thinking = "";
         runtime.turn.streamingAnswer = "";
         runtime.pendingConfirm = null;
         runtime.pendingQuestion = null;
         useSessionsStore().scheduleReload();
       }
-    }));
-    listeners.push(await listen<CollaborationReply & { session_id?: string }>("collaboration-reply", ({ payload }) => {
+    });
+    await subscribe<CollaborationReply & { session_id?: string }>("collaboration-reply", ({ payload }) => {
       const runtime = route(payload?.session_id);
       if (!runtime || runtime.collaborationTurns.has(payload.turn_id)) return;
       runtime.collaborationTurns.add(payload.turn_id);
@@ -455,10 +499,12 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
       runtime.turn.streamingAnswer = "";
       runtime.turn.toolEvents = [];
       runtime.turn.activity.reset();
-    }));
+    });
   }
 
   function stop(): void {
+    listenerEpoch++;
+    startPromise = null;
     listeners.splice(0).forEach((unlisten) => unlisten());
     started = false;
   }
