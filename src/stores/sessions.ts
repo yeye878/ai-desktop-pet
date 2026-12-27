@@ -1,7 +1,7 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen, type Event as TauriEvent, type UnlistenFn } from "@tauri-apps/api/event";
 import { compareSessions } from "../services/sessionLabels";
 
 /** 控制台里的对话窗口槽位：主对话 + 四个内置 CLI agent 窗口。 */
@@ -71,6 +71,9 @@ export const useSessionsStore = defineStore("sessions", () => {
   const activeMainId = ref("");
   const loading = ref(false);
   let loadVersion = 0;
+  let syncEpoch = 0;
+  let syncStarted = false;
+  let syncPromise: Promise<void> | null = null;
   let unlisteners: UnlistenFn[] = [];
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -87,7 +90,16 @@ export const useSessionsStore = defineStore("sessions", () => {
     return find(activeMainId.value) ?? bySlot("main")[0];
   }
 
+  function invalidatePendingLoad(reload = true) {
+    if (!loading.value) return;
+    loadVersion++;
+    loading.value = false;
+    if (reload) scheduleReload();
+  }
+
   function upsert(session: ChatSession) {
+    // 后端已确认的修改不能被修改前发起的列表查询回滚。
+    invalidatePendingLoad();
     const index = sessions.value.findIndex((item) => item.id === session.id);
     if (index >= 0) sessions.value[index] = { ...sessions.value[index], ...session };
     else sessions.value.push(session);
@@ -145,8 +157,10 @@ export const useSessionsStore = defineStore("sessions", () => {
 
   async function remove(id: string): Promise<void> {
     const result = await invoke<{ active_main_session_id?: string }>("delete_chat_session", { id });
+    invalidatePendingLoad();
     sessions.value = sessions.value.filter((session) => session.id !== id);
-    if (result?.active_main_session_id) activeMainId.value = result.active_main_session_id;
+    if (typeof result?.active_main_session_id === "string") activeMainId.value = result.active_main_session_id;
+    else if (activeMainId.value === id) activeMainId.value = bySlot("main")[0]?.id ?? "";
   }
 
   async function bind(id: string, patch: BindSessionPatch): Promise<ChatSession> {
@@ -179,22 +193,48 @@ export const useSessionsStore = defineStore("sessions", () => {
     }, delay);
   }
 
-  async function startSync(): Promise<void> {
-    stopSync();
-    const stopList = await listen("chat-sessions-changed", () => scheduleReload());
-    const stopActive = await listen<{ session?: ChatSession }>("chat-session-changed", ({ payload }) => {
+  function startSync(): Promise<void> {
+    if (syncPromise) return syncPromise;
+    if (syncStarted) return load();
+    const epoch = ++syncEpoch;
+    const request = registerSync(epoch).then(() => {
+      if (epoch === syncEpoch) syncStarted = true;
+    }).catch(error => {
+      if (epoch === syncEpoch) stopSync();
+      throw error;
+    }).finally(() => {
+      if (syncPromise === request) syncPromise = null;
+    });
+    syncPromise = request;
+    return request;
+  }
+
+  async function registerSync(epoch: number) {
+    const subscribe = async <T>(event: string, callback: (event: TauriEvent<T>) => void) => {
+      if (epoch !== syncEpoch) return;
+      const unlisten = await listen<T>(event, payload => {
+        if (epoch === syncEpoch) callback(payload);
+      });
+      if (epoch !== syncEpoch) unlisten();
+      else unlisteners.push(unlisten);
+    };
+    await subscribe("chat-sessions-changed", () => scheduleReload());
+    await subscribe<{ session?: ChatSession }>("chat-session-changed", ({ payload }) => {
       if (payload?.session) {
         upsert(payload.session);
         if (payload.session.slot === "main") activeMainId.value = payload.session.id;
       }
       scheduleReload();
     });
-    const stopCleared = await listen("chat-history-cleared", () => scheduleReload(0));
-    unlisteners.push(stopList, stopActive, stopCleared);
-    await load();
+    await subscribe("chat-history-cleared", () => scheduleReload(0));
+    if (epoch === syncEpoch) await load();
   }
 
   function stopSync(): void {
+    ++syncEpoch;
+    syncPromise = null;
+    syncStarted = false;
+    invalidatePendingLoad(false);
     unlisteners.splice(0).forEach((unlisten) => unlisten());
     if (reloadTimer !== null) {
       clearTimeout(reloadTimer);

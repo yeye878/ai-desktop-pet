@@ -830,3 +830,81 @@ test("浮窗刷新仅按同会话及接近时间复用轨迹，重复正文不�
   assert.equal(context.chat.messages[1].activity[0].text, "second");
   assert.equal(context.chat.messages[2].activity, undefined);
 });
+
+test("会话删除、改名或新建后，旧列表响应不得覆盖成功修改", async () => {
+  const old = makeSession({ id: "old" });
+  const fresh = makeSession({ id: "new", title: "新会话" });
+  for (const action of ["remove", "rename", "create"]) {
+    let release;
+    let loads = 0;
+    const store = loadSessionsStore({
+      listen: async () => () => {},
+      invoke: async (cmd) => {
+        if (cmd === "list_chat_sessions") {
+          if (++loads === 1) return [old];
+          return new Promise(resolve => { release = resolve; });
+        }
+        if (cmd === "get_active_chat_session") return old;
+        if (cmd === "delete_chat_session") return { active_main_session_id: "" };
+        if (cmd === "rename_chat_session") return { ...old, title: "改名" };
+        if (cmd === "create_chat_session") return fresh;
+      },
+    });
+    await store.load();
+    const stale = store.load();
+    if (action === "remove") await store.remove("old");
+    else if (action === "rename") await store.rename("old", "改名");
+    else await store.create("main");
+    release([old]);
+    await stale;
+    if (action === "remove") {
+      assert.equal(store.find("old"), undefined);
+      assert.equal(store.activeMainId, "");
+    } else if (action === "rename") assert.equal(store.find("old").title, "改名");
+    else {
+      assert.equal(store.find("new").title, "新会话");
+      assert.equal(store.activeMainId, "new");
+    }
+    store.stopSync();
+  }
+});
+
+test("startSync 同时启动不会重复注册，停止后迟到注册会立即释放", async () => {
+  let release;
+  const active = new Set();
+  const store = loadSessionsStore({
+    invoke: async cmd => cmd === "list_chat_sessions" ? [] : null,
+    listen: async (event, handler) => {
+      active.add(handler);
+      if (event === "chat-sessions-changed") await new Promise(resolve => { release = resolve; });
+      return () => active.delete(handler);
+    },
+  });
+  const first = store.startSync();
+  const second = store.startSync();
+  assert.equal(active.size, 1);
+  store.stopSync();
+  release();
+  await Promise.all([first, second]);
+  assert.equal(active.size, 0);
+});
+
+test("会话监听部分注册失败后会清理已注册监听并允许重试", async () => {
+  let failure = true;
+  const active = new Set();
+  const store = loadSessionsStore({
+    invoke: async cmd => cmd === "list_chat_sessions" ? [] : null,
+    listen: async (event, handler) => {
+      if (event === "chat-session-changed" && failure) throw Error("failed registration");
+      active.add(handler);
+      return () => active.delete(handler);
+    },
+  });
+  await assert.rejects(store.startSync(), /failed registration/);
+  assert.equal(active.size, 0);
+  failure = false;
+  await store.startSync();
+  assert.equal(active.size, 3);
+  store.stopSync();
+  assert.equal(active.size, 0);
+});
