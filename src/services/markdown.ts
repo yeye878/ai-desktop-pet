@@ -84,6 +84,10 @@ const UNORDERED_MARKER = /^([-+*])\s+(.*)$/;
 const TABLE_DIVIDER = /^\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?$/;
 const HR_PATTERN = /^(?:-{3,}|\*{3,}|_{3,})(?:\s+(?:-{3,}|\*{3,}|_{3,}))*$/;
 const FENCE_PATTERN = /^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)\s*$/;
+function isClosingFence(line: string, opener: string): boolean {
+  const match = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
+  return !!match && match[1][0] === opener[0] && match[1].length >= opener.length;
+}
 const CACHE_LIMIT = 200;
 /** 单条缓存正文的长度上限，超过就每次现算（长回复不值得常驻内存） */
 const CACHE_ENTRY_MAX_LENGTH = 4000;
@@ -117,16 +121,16 @@ function protectText(source: string): ProtectedText {
   const pending: string[] = [];
   let fence: string | null = null;
   for (const line of source.split("\n")) {
-    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+    const marker = FENCE_PATTERN.exec(line);
     if (fence === null && marker) {
-      fence = marker[1][0];
+      fence = marker[1];
       pending.length = 0;
       pending.push(line);
       continue;
     }
     if (fence !== null) {
       pending.push(line);
-      if (marker && marker[1][0] === fence) {
+      if (isClosingFence(line, fence)) {
         kept.push(stash(blocks, pending.join("\n")));
         fence = null;
         pending.length = 0;
@@ -173,7 +177,8 @@ function escapeHtml(value: string): string {
 function safeUrl(raw: string): string | null {
   const url = raw.trim();
   if (!url) return null;
-  if (url.startsWith("//")) return null;
+  // WebView URL 解析会移除制表/换行字符，并将反斜杠归一化为斜杠。
+  if (/[\u0000-\u001f\u007f\\]/.test(url) || url.startsWith("//")) return null;
   const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(url);
   if (scheme) {
     const name = scheme[1].toLowerCase();
@@ -470,10 +475,10 @@ function parseBlocks(source: string): Block[] {
     const fence = FENCE_PATTERN.exec(line);
     if (fence) {
       flushParagraph();
-      const marker = fence[1][0];
+      const marker = fence[1];
       const body: string[] = [];
       index += 1;
-      while (index < lines.length && !new RegExp("^\\s{0,3}" + marker + "{3,}\\s*$").test(lines[index])) {
+      while (index < lines.length && !isClosingFence(lines[index], marker)) {
         body.push(lines[index]);
         index += 1;
       }
@@ -693,7 +698,7 @@ export function markdownToPlainText(text: string, context?: MarkdownContext): st
 }
 
 const MESSAGE_CACHE_LIMIT = 40;
-const messageCache = new Map<string, { source: string; segments: MessageRenderSegment[] }>();
+const messageCache = new Map<string, { source: string; signature: string; segments: MessageRenderSegment[] }>();
 
 /**
  * 把一条消息切成"引用块 + Markdown 正文"的渲染分段。
@@ -705,9 +710,10 @@ export function renderMessageSegments(
 ): MessageRenderSegment[] {
   const text = (raw ?? "").replace(/\r\n/g, "\n");
   const key = options.cacheKey;
+  const signature = contextSignature(options);
   if (key) {
     const hit = messageCache.get(key);
-    if (hit && hit.source === text) return hit.segments;
+    if (hit && hit.source === text && hit.signature === signature) return hit.segments;
   }
 
   const segments: MessageRenderSegment[] = [];
@@ -730,7 +736,7 @@ export function renderMessageSegments(
       const oldest = messageCache.keys().next().value;
       if (oldest !== undefined) messageCache.delete(oldest);
     }
-    messageCache.set(key, { source: text, segments: visible });
+    messageCache.set(key, { source: text, signature, segments: visible });
   }
   return visible;
 }

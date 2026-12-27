@@ -273,6 +273,41 @@ it("渲染失败的公式原样展示而不是崩掉", () => {
   assert.ok(!html.includes("\uE000"), "不该泄漏占位符：" + html);
 });
 
+it("链接白名单拒绝浏览器会归一化的控制字符与反斜杠网络地址", () => {
+  for (const url of ["java\tscript:alert(1)", "java\rscript:alert(1)", "da\tta:text/html,abc", B+B+"example.com", "/"+B+"example.com"]) {
+    const html = renderMarkdown("[点击](<" + url + ">)");
+    assert.ok(!html.includes("<a "), "不安全链接不可点击：" + html);
+  }
+  for (const url of ["https://example.com/page", "mailto:hello@example.com", "./docs/readme.md"]) {
+    assert.ok(renderMarkdown("[链接](<" + url + ">)").includes("<a "));
+  }
+});
+
+it("四反引号代码围栏仅能由同类且不少于四个反引号闭合", () => {
+  const fence = TICK.repeat(4);
+  const inner = TICK.repeat(3);
+  const source = [fence+"markdown", inner+"js", "const x = 1;", inner, "$x^2$", fence, "", "**结束**"].join("\n");
+  const html = renderMarkdown(source);
+  assert.ok(html.includes('<pre class="md-pre" data-lang="markdown"><code>'+inner+'js\nconst x = 1;\n'+inner+'\n$x^2$</code></pre>'), html);
+  assert.ok(!html.includes("katex"), html);
+  assert.ok(html.includes("<strong>结束</strong>"), html);
+});
+
+it("消息分段缓存随提及渲染上下文更新，不复用错误样式", () => {
+  const first = renderMessageSegments("@代码助手 你好", { cacheKey: "same-message", names: ["代码助手"] });
+  const second = renderMessageSegments("@代码助手 你好", { cacheKey: "same-message", names: ["其他助手"] });
+  assert.ok(first[0].html.includes("md-mention"));
+  assert.ok(!second[0].html.includes("md-mention"));
+});
+
+it("引用截断保持合法 UTF-16，不把 emoji 切成半个字符", () => {
+  const { truncateQuoteContent } = loadModule("src/services/quoteParser.ts");
+  const text = "a".repeat(1999) + "😀" + "b";
+  const output = truncateQuoteContent(text);
+  assert.equal(output, "a".repeat(1999) + "\n…（原文过长已截断）");
+  assert.equal(truncateQuoteContent("a".repeat(1998) + "😀" + "b"), "a".repeat(1998) + "😀\n…（原文过长已截断）");
+});
+
 // ===== 直接运行入口 =====
 if (require.main === module) {
   let passed = 0;

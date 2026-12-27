@@ -83,5 +83,9 @@ export const QUOTE_CONTENT_MAX_LENGTH = 2000;
 /** 超长引用内容截断，尾部加省略提示 */
 export function truncateQuoteContent(content: string): string {
   if (content.length <= QUOTE_CONTENT_MAX_LENGTH) return content;
-  return `${content.slice(0, QUOTE_CONTENT_MAX_LENGTH)}\n…（原文过长已截断）`;
+  let end = QUOTE_CONTENT_MAX_LENGTH;
+  const last = content.charCodeAt(end - 1);
+  const next = content.charCodeAt(end);
+  if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+  return `${content.slice(0, end)}\n…（原文过长已截断）`;
 }
