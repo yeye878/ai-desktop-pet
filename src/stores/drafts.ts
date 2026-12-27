@@ -11,28 +11,41 @@ const MAX_DRAFTS = 50;
  * 组件里的 ref 随之丢失。草稿放到 store 里，页面切回来时按会话恢复未发送的内容。
  */
 export const useDraftStore = defineStore("drafts", () => {
-  const drafts = ref<Record<string, string>>({});
+  const drafts = ref(new Map<string, string>());
+  // 独立的非响应式访问顺序，读取草稿不触发额外界面重绘。
+  const recent = new Set<string>();
+
+  function touch(key: string) {
+    recent.delete(key);
+    recent.add(key);
+  }
 
   function get(key: string): string {
     if (!key) return "";
-    return drafts.value[key] ?? "";
+    const value = drafts.value.get(key);
+    if (value !== undefined) touch(key);
+    return value ?? "";
   }
 
   function set(key: string, value: string): void {
     if (!key) return;
-    if (value) {
-      drafts.value[key] = value;
-    } else {
-      delete drafts.value[key];
+    if (!value) {
+      remove(key);
+      return;
     }
-    const keys = Object.keys(drafts.value);
-    if (keys.length > MAX_DRAFTS) {
-      for (const stale of keys.slice(0, keys.length - MAX_DRAFTS)) delete drafts.value[stale];
+    touch(key);
+    drafts.value.set(key, value);
+    while (recent.size > MAX_DRAFTS) {
+      const stale = recent.values().next().value;
+      if (stale === undefined) break;
+      remove(stale);
     }
   }
 
   function remove(key: string): void {
-    if (key) delete drafts.value[key];
+    if (!key) return;
+    recent.delete(key);
+    drafts.value.delete(key);
   }
 
   return { get, set, remove };

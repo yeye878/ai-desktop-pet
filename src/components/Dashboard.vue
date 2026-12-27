@@ -2380,6 +2380,8 @@ function isSessionBusy(sessionId: string): boolean {
 function clearAgentSessionState(sessionId: string) {
   if (!sessionId) return;
   sessionRuntime.remove(sessionId);
+  draftStore.remove(`session:${sessionId}`);
+  attachments.clear(sessionId);
   delete mainTurns[sessionId];
 }
 function clearAllAgentSessionState() {

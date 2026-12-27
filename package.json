@@ -42,7 +42,8 @@
     "verify:dsh-backend": "cargo test --manifest-path src-tauri/Cargo.toml --lib dsh::tests::mock_provider -- --ignored --nocapture",
     "verify:claude-permissions": "cargo test --manifest-path src-tauri/Cargo.toml --lib mcp_permission::tests::claude_cli -- --ignored --nocapture",
     "verify:voice": "node --test scripts/verify-voice.cjs",
-    "verify:skills": "node --test scripts/verify-skills.cjs"
+    "verify:skills": "node --test scripts/verify-skills.cjs",
+    "verify:drafts": "node --test scripts/verify-drafts.cjs"
   },
   "dependencies": {
     "@lucide/vue": "^1.53.0",
