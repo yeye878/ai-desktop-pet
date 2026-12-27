@@ -359,6 +359,7 @@ fn has_sensitive_component(path: &Path) -> bool {
                 | ".credentials.json"
                 | ".codex"
                 | ".dsh"
+                | ".opencode"
                 | ".configstore"
                 | "credentials.json"
                 | ".credentials.yaml"
@@ -1028,7 +1029,7 @@ pub fn tool_definitions() -> Vec<serde_json::Value> {
             "type": "function",
             "function": {
                 "name": "list_agents",
-                "description": "列出本应用里现有的智能体角色：内置的 claude / codex，以及用户自定义的智能体（名字、头像、一句话描述、执行后端、免确认工具、角色设定字数）。用户提到某个智能体、或想在已有角色上改动时，先调用它看现状，避免重名或重复创建。",
+                "description": "列出本应用里现有的智能体角色：内置的 claude / codex / dsh / opencode，以及用户自定义的智能体（名字、头像、一句话描述、执行后端、免确认工具、角色设定字数）。用户提到某个智能体、或想在已有角色上改动时，先调用它看现状，避免重名或重复创建。",
                 "parameters": {
                     "type": "object",
                     "properties": {},
@@ -1044,7 +1045,7 @@ pub fn tool_definitions() -> Vec<serde_json::Value> {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "name": { "type": "string", "description": "智能体名字，2-8 个汉字，不能含空格或 @，也不能叫 claude / codex，会用于对话中的 @ 提及" },
+                        "name": { "type": "string", "description": "智能体名字，2-8 个汉字，不能含空格或 @，也不能叫 claude / codex / dsh / opencode，会用于对话中的 @ 提及" },
                         "avatar": { "type": "string", "description": "一个 emoji 头像，如 📐 ✍️ 🗂️ 🧮" },
                         "description": { "type": "string", "description": "一句话说明它擅长什么（20-40 字），会显示在 @ 提及列表里" },
                         "system_prompt": { "type": "string", "description": "完整的角色设定（120-800 字），用第二人称「你」书写，包含：身份、职责与工作范围、工作方式（先做什么再做什么）、输出风格、边界（不做什么）。要具体可执行，不要照抄用户原话。" },
@@ -1063,7 +1064,7 @@ pub fn tool_definitions() -> Vec<serde_json::Value> {
             "type": "function",
             "function": {
                 "name": "update_agent",
-                "description": "修改一个已存在的自定义智能体（按名字或 id 定位）。只更新传入的字段，其余保持原样。典型用途：把只有一句话描述、角色设定为空的智能体补全成完整角色；换头像；调整免确认工具；改名。内置的 claude / codex 不可修改。",
+                "description": "修改一个已存在的自定义智能体（按名字或 id 定位）。只更新传入的字段，其余保持原样。典型用途：把只有一句话描述、角色设定为空的智能体补全成完整角色；换头像；调整免确认工具；改名。内置的 claude / codex / dsh / opencode 不可修改。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1087,11 +1088,11 @@ pub fn tool_definitions() -> Vec<serde_json::Value> {
             "type": "function",
             "function": {
                 "name": "delegate_to_agent",
-                "description": "在主会话中按任务类型委派一个团队智能体（如 claude、codex、dsh 或智能体工坊中的自定义角色）处理明确的子任务，并将对方的工作结果返回给主助理验收与汇总。适合多文件代码实现、独立代码审查/复核、专项调研或写作；简单问答请主助理直接回答，不要过度委派。",
+                "description": "在主会话中按任务类型委派一个团队智能体（如 claude、codex、dsh、opencode 或智能体工坊中的自定义角色）处理明确的子任务，并将对方的工作结果返回给主助理验收与汇总。适合多文件代码实现、独立代码审查/复核、专项调研或写作；简单问答请主助理直接回答，不要过度委派。",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "agent": { "type": "string", "description": "目标智能体名字（不带 @，如 claude、codex、dsh 或自定义角色名）" },
+                        "agent": { "type": "string", "description": "目标智能体名字（不带 @，如 claude、codex、dsh、opencode 或自定义角色名）" },
                         "task": { "type": "string", "description": "分配给该智能体的具体任务说明、涉及文件路径/范围与限制条件" },
                         "context_summary": { "type": "string", "description": "可选：主助理提炼的关键背景、已知事实或前置结论，减少对方摸索" },
                         "acceptance_criteria": { "type": "string", "description": "可选：验收标准与期望产出格式（如改动文件列表、验证命令结果、风险点清单）" }
@@ -1151,50 +1152,56 @@ pub async fn execute_tool(
     args: &serde_json::Value,
     preferred_search_provider: &str,
 ) -> String {
+    // 在工具结果转成模型可读文本之前记录原始成功状态，失败消息不能成为调研来源。
+    let outcome = execute_tool_result(name, args, preferred_search_provider).await;
+    let succeeded = outcome.is_ok();
+    let output = outcome.unwrap_or_else(|e| e);
+    crate::orchestration::executor::record_tool_evidence(name, args, &output, succeeded);
+    output
+}
+
+async fn execute_tool_result(
+    name: &str,
+    args: &serde_json::Value,
+    preferred_search_provider: &str,
+) -> Result<String, String> {
     // 执行端强制：只读调用（评估/审核）即使模型 hallucinate 出写工具也拒绝。
     if crate::orchestration::executor::orch_read_only() && !is_read_only_tool(name) {
-        return format!("只读调用拒绝工具 {name}：该角色仅允许只读工具");
+        return Err(format!("只读调用拒绝工具 {name}：该角色仅允许只读工具"));
     }
     let timeout_duration = std::time::Duration::from_secs(30);
     match name {
         "read_file" => match tokio::time::timeout(timeout_duration, exec_read_file(args)).await {
-            Ok(result) => result.unwrap_or_else(|e| e),
-            Err(_) => "读取文件超时 (30秒)".to_string(),
+            Ok(result) => result,
+            Err(_) => Err("读取文件超时 (30秒)".to_string()),
         },
         "write_file" => match tokio::time::timeout(timeout_duration, exec_write_file(args)).await {
-            Ok(result) => result.unwrap_or_else(|e| e),
-            Err(_) => "写入文件超时 (30秒)".to_string(),
+            Ok(result) => result,
+            Err(_) => Err("写入文件超时 (30秒)".to_string()),
         },
         "list_directory" => {
             match tokio::time::timeout(timeout_duration, exec_list_directory(args)).await {
-                Ok(result) => result.unwrap_or_else(|e| e),
-                Err(_) => "列出目录超时 (30秒)".to_string(),
+                Ok(result) => result,
+                Err(_) => Err("列出目录超时 (30秒)".to_string()),
             }
         }
-        "run_command" => exec_run_command(args).await.unwrap_or_else(|e| e),
+        "run_command" => exec_run_command(args).await,
         "web_search" => {
-            let options = match SearchOptions::from_tool_args(args) {
-                Ok(options) => options,
-                Err(message) => return message,
-            };
+            let options = SearchOptions::from_tool_args(args)?;
             let has_advanced_options = args.get("max_results").is_some()
                 || args.get("site").is_some()
                 || args.get("exclude_domains").is_some()
                 || args.get("recency_days").is_some();
             if has_advanced_options {
-                web_search_with_options(&options, preferred_search_provider)
-                    .await
-                    .unwrap_or_else(|e| e)
+                web_search_with_options(&options, preferred_search_provider).await
             } else {
-                web_search(&options.query, preferred_search_provider)
-                    .await
-                    .unwrap_or_else(|e| e)
+                web_search(&options.query, preferred_search_provider).await
             }
         }
         "read_webpage" => {
             let url = args["url"].as_str().unwrap_or("");
             if url.is_empty() {
-                "URL 不能为空".to_string()
+                Err("URL 不能为空".to_string())
             } else {
                 let focus_query = args["query"]
                     .as_str()
@@ -1206,40 +1213,34 @@ pub async fn execute_tool(
                 )
                 .await
                 {
-                    Ok(result) => result.unwrap_or_else(|e| e),
-                    Err(_) => "读取网页超时 (15秒)".to_string(),
+                    Ok(result) => result,
+                    Err(_) => Err("读取网页超时 (15秒)".to_string()),
                 }
             }
         }
-        "get_weather" => exec_get_weather(args).await.unwrap_or_else(|e| e),
-        "open_app" => exec_open_app(args).await.unwrap_or_else(|e| e),
-        "computer_screenshot" => computer_use::screenshot(args).await.unwrap_or_else(|e| e),
-        "computer_mouse" => computer_use::mouse(args).await.unwrap_or_else(|e| e),
-        "computer_keyboard" => computer_use::keyboard(args).await.unwrap_or_else(|e| e),
-        "computer_wait" => computer_use::wait(args).await.unwrap_or_else(|e| e),
-        "window_list" => computer_use::window_list(args).await.unwrap_or_else(|e| e),
-        "window_focus" => computer_use::window_focus(args).await.unwrap_or_else(|e| e),
-        "browser_open" => computer_use::browser_open(args).await.unwrap_or_else(|e| e),
-        "browser_navigate" => computer_use::browser_navigate(args)
-            .await
-            .unwrap_or_else(|e| e),
-        "browser_snapshot" => computer_use::browser_snapshot(args)
-            .await
-            .unwrap_or_else(|e| e),
-        "browser_extract" => computer_use::browser_extract(args)
-            .await
-            .unwrap_or_else(|e| e),
-        "browser_click" => computer_use::browser_click(args).await.unwrap_or_else(|e| e),
-        "browser_type" => computer_use::browser_type(args).await.unwrap_or_else(|e| e),
-        "browser_press" => computer_use::browser_press(args).await.unwrap_or_else(|e| e),
-        "browser_scroll" => computer_use::browser_scroll(args).await.unwrap_or_else(|e| e),
-        "browser_back" => computer_use::browser_back(args).await.unwrap_or_else(|e| e),
-        "browser_forward" => computer_use::browser_forward(args).await.unwrap_or_else(|e| e),
-        "browser_status" => computer_use::browser_status(args).await.unwrap_or_else(|e| e),
-        "browser_close" => computer_use::browser_close(args).await.unwrap_or_else(|e| e),
-        "create_scheduled_task" => exec_create_scheduled_task(args).await.unwrap_or_else(|e| e),
-        "list_scheduled_tasks" => exec_list_scheduled_tasks().await.unwrap_or_else(|e| e),
-        "file_search" => exec_file_search(args).await.unwrap_or_else(|e| e),
+        "get_weather" => exec_get_weather(args).await,
+        "open_app" => exec_open_app(args).await,
+        "computer_screenshot" => computer_use::screenshot(args).await,
+        "computer_mouse" => computer_use::mouse(args).await,
+        "computer_keyboard" => computer_use::keyboard(args).await,
+        "computer_wait" => computer_use::wait(args).await,
+        "window_list" => computer_use::window_list(args).await,
+        "window_focus" => computer_use::window_focus(args).await,
+        "browser_open" => computer_use::browser_open(args).await,
+        "browser_navigate" => computer_use::browser_navigate(args).await,
+        "browser_snapshot" => computer_use::browser_snapshot(args).await,
+        "browser_extract" => computer_use::browser_extract(args).await,
+        "browser_click" => computer_use::browser_click(args).await,
+        "browser_type" => computer_use::browser_type(args).await,
+        "browser_press" => computer_use::browser_press(args).await,
+        "browser_scroll" => computer_use::browser_scroll(args).await,
+        "browser_back" => computer_use::browser_back(args).await,
+        "browser_forward" => computer_use::browser_forward(args).await,
+        "browser_status" => computer_use::browser_status(args).await,
+        "browser_close" => computer_use::browser_close(args).await,
+        "create_scheduled_task" => exec_create_scheduled_task(args).await,
+        "list_scheduled_tasks" => exec_list_scheduled_tasks().await,
+        "file_search" => exec_file_search(args).await,
         "code_search" => {
             match tokio::time::timeout(
                 std::time::Duration::from_secs(60),
@@ -1247,27 +1248,27 @@ pub async fn execute_tool(
             )
             .await
             {
-                Ok(result) => result.unwrap_or_else(|e| e),
-                Err(_) => "搜索代码超时 (60秒)，请缩小搜索范围（指定 directory/glob）".to_string(),
+                Ok(result) => result,
+                Err(_) => Err("搜索代码超时 (60秒)，请缩小搜索范围（指定 directory/glob）".to_string()),
             }
         }
         "edit_file" => match tokio::time::timeout(timeout_duration, exec_edit_file(args)).await {
-            Ok(result) => result.unwrap_or_else(|e| e),
-            Err(_) => "修改文件超时 (30秒)".to_string(),
+            Ok(result) => result,
+            Err(_) => Err("修改文件超时 (30秒)".to_string()),
         },
-        "search_memory" => exec_search_memory(args).await.unwrap_or_else(|e| e),
-        "list_agents" => agent_store_tools::exec_list_agents(),
-        "create_agent" => agent_store_tools::exec_create_agent(args),
-        "update_agent" => agent_store_tools::exec_update_agent(args),
-        "save_memory" => exec_save_memory(args).await.unwrap_or_else(|e| e),
-        "delete_memory" => exec_delete_memory(args).await.unwrap_or_else(|e| e),
+        "search_memory" => exec_search_memory(args).await,
+        "list_agents" => Ok(agent_store_tools::exec_list_agents()),
+        "create_agent" => Ok(agent_store_tools::exec_create_agent(args)),
+        "update_agent" => Ok(agent_store_tools::exec_update_agent(args)),
+        "save_memory" => exec_save_memory(args).await,
+        "delete_memory" => exec_delete_memory(args).await,
         "create_docx" => {
             match tokio::time::timeout(timeout_duration, exec_create_docx(args)).await {
-                Ok(result) => result.unwrap_or_else(|e| e),
-                Err(_) => "生成 Word 文档超时 (30秒)".to_string(),
+                Ok(result) => result,
+                Err(_) => Err("生成 Word 文档超时 (30秒)".to_string()),
             }
         }
-        _ => format!("未知工具: {name}"),
+        _ => Err(format!("未知工具: {name}")),
     }
 }
 

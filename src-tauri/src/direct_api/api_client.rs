@@ -3,6 +3,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use crate::agent_turn::{classify_http_status, retry_after_ms_from_headers, TurnErrorKind};
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct DirectApiConfig {
@@ -163,11 +165,62 @@ impl Utf8ChunkDecoder {
     }
 }
 
-/// 发起流式请求失败：区分能否重试（401 / 400 这类配置错误重试多少次都一样）。
-#[derive(Debug)]
+/// 发起请求失败：流式/非流式共用同一套结构化分类（状态码 → kind / retryable / Retry-After）。
+#[derive(Debug, Clone)]
 pub struct StreamRequestError {
     pub message: String,
     pub retryable: bool,
+    pub kind: TurnErrorKind,
+    pub status_code: Option<u16>,
+    pub retry_after_ms: Option<u64>,
+}
+
+impl StreamRequestError {
+    pub fn new(
+        message: impl Into<String>,
+        kind: TurnErrorKind,
+        status_code: Option<u16>,
+        retryable: bool,
+        retry_after_ms: Option<u64>,
+    ) -> Self {
+        Self { message: message.into(), retryable, kind, status_code, retry_after_ms }
+    }
+
+    /// 非 2xx 响应：按状态码分类，不把响应正文当作重试依据；同时读取 Retry-After 提示。
+    pub fn from_http_status(
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            retryable: is_retryable_status(status),
+            kind: classify_http_status(status.as_u16()),
+            status_code: Some(status.as_u16()),
+            retry_after_ms: retry_after_ms_from_headers(headers),
+        }
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(message, TurnErrorKind::Timeout, None, true, None)
+    }
+
+    pub fn transport(error: &reqwest::Error, message: impl Into<String>) -> Self {
+        let kind = if error.is_timeout() { TurnErrorKind::Timeout } else { TurnErrorKind::Network };
+        Self::new(message, kind, None, true, None)
+    }
+
+    pub fn protocol(message: impl Into<String>) -> Self {
+        Self::new(message, TurnErrorKind::Protocol, None, false, None)
+    }
+
+    pub fn api_payload(message: impl Into<String>) -> Self {
+        Self::new(message, TurnErrorKind::Unknown, None, false, None)
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        self.retryable
+    }
 }
 
 impl std::fmt::Display for StreamRequestError {
@@ -828,6 +881,26 @@ pub fn build_models_url(base_url: &str) -> String {
     format!("{}/v1/models", url)
 }
 
+pub(crate) fn add_opencode_session_header(
+    request: reqwest::RequestBuilder,
+    url: &str,
+    session_id: &str,
+) -> reqwest::RequestBuilder {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return request;
+    }
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return request;
+    };
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host == "opencode.ai" || host.ends_with(".opencode.ai") {
+        request.header("x-opencode-session", session_id)
+    } else {
+        request
+    }
+}
+
 // ===== Responses API 支持 =====
 
 /// 将 chat/completions 格式的 messages 转换为 Responses API 的 input 格式
@@ -1111,6 +1184,7 @@ pub async fn call_chat_completions_stream(
     config: &DirectApiConfig,
     messages: &Vec<serde_json::Value>,
     tools: Option<Vec<serde_json::Value>>,
+    session_id: &str,
 ) -> Result<reqwest::Response, StreamRequestError> {
     let url = build_chat_completions_url(&config.base_url, &config.api_mode);
 
@@ -1147,33 +1221,31 @@ pub async fn call_chat_completions_stream(
     if !config.api_key.trim().is_empty() {
         req = req.header("Authorization", format!("Bearer {}", config.api_key.trim()));
     }
+    req = add_opencode_session_header(req, &url, session_id);
 
+    crate::orchestration::executor::count_model_request();
     let res = tokio::time::timeout(Duration::from_secs(60), req.send())
         .await
-        .map_err(|_| StreamRequestError {
-            message: "API 请求超过 60 秒没有响应，请检查网络、Base URL 或代理配置。".to_string(),
-            retryable: true,
-        })?
-        .map_err(|e| StreamRequestError {
-            message: format!("{e}"),
-            retryable: true,
-        })?;
+        .map_err(|_| StreamRequestError::timeout("API 请求超过 60 秒没有响应，请检查网络、Base URL 或代理配置。"))?
+        .map_err(|e| StreamRequestError::transport(&e, format!("{e}")))?;
 
     let status = res.status();
     if !status.is_success() {
+        let headers = res.headers().clone();
         let err_text = res
             .text()
             .await
             .unwrap_or_else(|_| "无法读取错误详情".to_string());
-        return Err(StreamRequestError {
-            message: format!(
+        return Err(StreamRequestError::from_http_status(
+            status,
+            &headers,
+            format!(
                 "API 返回错误 {} ({}): {}",
                 status.as_u16(),
                 url,
                 clean_api_error_text(&err_text)
             ),
-            retryable: is_retryable_status(status),
-        });
+        ));
     }
 
     Ok(res)
@@ -1184,7 +1256,8 @@ pub async fn call_chat_completions_non_stream(
     config: &DirectApiConfig,
     messages: &Vec<serde_json::Value>,
     tools: Option<Vec<serde_json::Value>>,
-) -> Result<NonStreamResult, String> {
+    session_id: &str,
+) -> Result<NonStreamResult, StreamRequestError> {
     let url = build_chat_completions_url(&config.base_url, &config.api_mode);
 
     let body = if config.api_mode == "responses" {
@@ -1220,25 +1293,34 @@ pub async fn call_chat_completions_non_stream(
     if !config.api_key.trim().is_empty() {
         req = req.header("Authorization", format!("Bearer {}", config.api_key.trim()));
     }
+    req = add_opencode_session_header(req, &url, session_id);
 
     // 非流式请求要等模型整段生成完才返回响应头：长回复、写大文件的工具调用经常超过 60 秒，
     // 以前固定 60 秒一律判超时。这里给整个请求（含读取响应体）5 分钟。
     const NON_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
     let started = std::time::Instant::now();
+    crate::orchestration::executor::count_model_request();
     let res = tokio::time::timeout(NON_STREAM_TIMEOUT, req.send())
         .await
-        .map_err(|_| "API 请求超过 5 分钟没有返回，请检查网络、Base URL 或代理配置；回复很长时可以改用流式模式。".to_string())?
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|_| StreamRequestError::timeout("API 请求超过 5 分钟没有返回，请检查网络、Base URL 或代理配置；回复很长时可以改用流式模式。"))?
+        .map_err(|e| StreamRequestError::transport(&e, format!("{e}")))?;
 
     if !res.status().is_success() {
+        let status = res.status();
+        let headers = res.headers().clone();
         let err_text = res
             .text()
             .await
             .unwrap_or_else(|_| "无法读取错误详情".to_string());
-        return Err(format!(
-            "API 返回错误 ({}): {}",
-            url,
-            clean_api_error_text(&err_text)
+        return Err(StreamRequestError::from_http_status(
+            status,
+            &headers,
+            format!(
+                "API 返回错误 {} ({}): {}",
+                status.as_u16(),
+                url,
+                clean_api_error_text(&err_text)
+            ),
         ));
     }
 
@@ -1246,21 +1328,21 @@ pub async fn call_chat_completions_non_stream(
     let remaining = NON_STREAM_TIMEOUT.saturating_sub(started.elapsed()).max(Duration::from_secs(10));
     let response_text = tokio::time::timeout(remaining, res.text())
         .await
-        .map_err(|_| "读取响应内容超时，可以改用流式模式。".to_string())?
-        .map_err(|e| format!("读取响应内容失败: {e}"))?;
+        .map_err(|_| StreamRequestError::timeout("读取响应内容超时，可以改用流式模式。"))?
+        .map_err(|e| StreamRequestError::transport(&e, format!("读取响应内容失败: {e}")))?;
 
     // 空响应体检测
     if response_text.trim().is_empty() {
-        return Err("API 返回了 HTTP 200，但响应体为空。可能原因：API 服务端错误、Base URL 配置错误、或请求被中间代理拦截。".to_string());
+        return Err(StreamRequestError::protocol("API 返回了 HTTP 200，但响应体为空。可能原因：API 服务端错误、Base URL 配置错误、或请求被中间代理拦截。"));
     }
 
     // HTML 响应检测（API 返回了登录页面或错误页面）
     let trimmed = response_text.trim();
     if looks_like_html(trimmed) {
-        return Err(format!(
+        return Err(StreamRequestError::protocol(format!(
             "API 返回了 HTML 页面而非 JSON 响应：{}。请检查 Base URL、API Key、上游网关或网络代理。",
             clean_api_error_text(trimmed)
-        ));
+        )));
     }
 
     // Responses API 模式：优先使用专用解析器
@@ -1275,9 +1357,9 @@ pub async fn call_chat_completions_non_stream(
     }
 
     // 策略1: 直接 JSON 解析
-    if let Ok(value) = serde_json::from_str::<Value>(&response_text) {
-        if let Some(message) = api_error_message_from_value(&value) {
-            return Err(message);
+        if let Ok(value) = serde_json::from_str::<Value>(&response_text) {
+            if let Some(message) = api_error_message_from_value(&value) {
+            return Err(StreamRequestError::api_payload(message));
         }
 
         let content = ContentExtractor::extract_content(&value);
@@ -1294,20 +1376,22 @@ pub async fn call_chat_completions_non_stream(
 
         // 检查是否只有 reasoning
         if ContentExtractor::extract_reasoning(&value).is_some() {
-            return Err("接口只返回了 reasoning（思考过程），没有返回正文内容。请检查模型是否支持内容输出。".to_string());
+            return Err(StreamRequestError::protocol("接口只返回了 reasoning（思考过程），没有返回正文内容。请检查模型是否支持内容输出。"));
         }
     }
 
     // 策略2: 如果看起来像SSE格式，尝试SSE解析（同时兼容 Chat Completions 与 Responses API）
     if looks_like_sse(trimmed) || response_text.contains("data:") {
-        if let Some(result) = parse_sse_to_non_stream_result(&response_text)? {
+        if let Some(result) = parse_sse_to_non_stream_result(&response_text)
+            .map_err(StreamRequestError::protocol)?
+        {
             return Ok(result);
         }
         if looks_like_sse(trimmed) {
-            return Err(format!(
+            return Err(StreamRequestError::protocol(format!(
                 "接口返回了 SSE 流式响应，但未提取到正文或工具调用内容。响应内容预览: {}",
                 truncate_chars(&response_text, 200)
-            ));
+            )));
         }
     }
 
@@ -1325,10 +1409,10 @@ pub async fn call_chat_completions_non_stream(
     }
 
     // 所有策略失败，返回详细错误
-    Err(format!(
+    Err(StreamRequestError::protocol(format!(
         "接口返回了HTTP 200，但响应不是有效的JSON格式。响应内容预览: {}",
         truncate_chars(&response_text, 200)
-    ))
+    )))
 }
 
 pub async fn list_models(
@@ -1387,6 +1471,48 @@ pub async fn list_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_header(url: &str, session_id: &str) -> Option<String> {
+        let request = reqwest::Client::new().post(url);
+        add_opencode_session_header(request, url, session_id)
+            .build()
+            .expect("build request")
+            .headers()
+            .get("x-opencode-session")
+            .map(|value| value.to_str().expect("session header is text").to_string())
+    }
+
+    #[test]
+    fn opencode_requests_include_session_for_chat_and_responses_endpoints() {
+        for endpoint in ["chat/completions", "responses"] {
+            let url = format!("https://opencode.ai/zen/go/v1/{endpoint}");
+            assert_eq!(
+                session_header(&url, " conversation-1 "),
+                Some("conversation-1".to_string())
+            );
+        }
+        assert_eq!(
+            session_header("https://api.opencode.ai/v1/chat/completions", "conversation-1"),
+            Some("conversation-1".to_string())
+        );
+    }
+
+    #[test]
+    fn opencode_session_header_is_scoped_to_the_provider_and_conversation() {
+        let url = "https://opencode.ai/zen/go/v1/chat/completions";
+        let first = session_header(url, "conversation-1");
+        assert_eq!(first, session_header(url, "conversation-1"));
+        assert_ne!(first, session_header(url, "conversation-2"));
+
+        for other_url in [
+            "https://api.openai.com/v1/chat/completions",
+            "https://opencode.ai.example.com/v1/chat/completions",
+            "https://example.com/opencode.ai/v1/chat/completions",
+        ] {
+            assert_eq!(session_header(other_url, "conversation-1"), None);
+        }
+        assert_eq!(session_header(url, "  "), None);
+    }
 
     #[test]
     fn extracts_and_cleans_html_error_from_sse() {

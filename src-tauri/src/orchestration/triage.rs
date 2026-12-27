@@ -55,23 +55,14 @@ pub async fn assess_with_roster(
     task_revision: u32,
     repair_attempt: u32,
 ) -> Result<AssessOutcome, TriageError> {
-    let context_pack = if roster_context.trim().is_empty() {
-        format!("冻结的用户原始要求（需求版本 {task_revision}）：\n{request}")
-    } else {
-        format!("冻结的用户原始要求（需求版本 {task_revision}）：\n{request}\n\n{roster_context}")
-    };
-    let contract = TaskContract {
-        objective: request.to_string(),
-        context_pack,
-        ..Default::default()
-    };
+    let contract = assessment_contract(request, roster_context, task_revision);
     let first = executor.execute(ctx, &contract).await?;
     let mut invocations_used = 1;
     let mut repaired = false;
     let mut repair_result = None;
     let mut primary_result = first.clone();
 
-    let parsed = parse_and_validate(&first, task_revision);
+    let parsed = validate_assessment(&first, task_revision);
     let assessment = match parsed {
         Ok(assessment) => assessment,
         Err(first_error) => {
@@ -79,17 +70,11 @@ pub async fn assess_with_roster(
             let mut repair_ctx = ctx.clone();
             repair_ctx.invocation_id = new_id("inv");
             repair_ctx.attempt = repair_attempt;
-            let repair_contract = TaskContract {
-                objective: format!(
-                    "上一次评估输出未通过校验：{first_error}\n原始输出：\n{}\n只输出修正后的完整 JSON（字段不变），不要重新评估，不要附加解释。",
-                    truncate_utf8(&first.text, 4000)
-                ),
-                ..Default::default()
-            };
+            let repair_contract = assessment_repair_contract(&first, &first_error);
             let second = executor.execute(&repair_ctx, &repair_contract).await?;
             invocations_used += 1;
             repaired = true;
-            let assessment = parse_and_validate(&second, task_revision)
+            let assessment = validate_assessment(&second, task_revision)
                 .map_err(|e| TriageError::Blocked(format!("评估 JSON 无效且修复失败：{e}")))?;
             repair_result = Some((repair_ctx.invocation_id, repair_attempt, second.clone()));
             primary_result = second;
@@ -105,7 +90,32 @@ pub async fn assess_with_roster(
     })
 }
 
-fn parse_and_validate(
+/// 评估调用合同：冻结请求 + 候选花名册；只读角色，不加载聊天上下文。
+pub fn assessment_contract(request: &str, roster_context: &str, task_revision: u32) -> TaskContract {
+    let context_pack = if roster_context.trim().is_empty() {
+        format!("冻结的用户原始要求（需求版本 {task_revision}）：\n{request}")
+    } else {
+        format!("冻结的用户原始要求（需求版本 {task_revision}）：\n{request}\n\n{roster_context}")
+    };
+    TaskContract {
+        objective: request.to_string(),
+        context_pack,
+        ..Default::default()
+    }
+}
+
+/// 一次受限格式修复的合同：只修 JSON/字段，不重新评估。
+pub fn assessment_repair_contract(first_result: &InvocationResult, error: &str) -> TaskContract {
+    TaskContract {
+        objective: format!(
+            "上一次评估输出未通过校验：{error}\n原始输出：\n{}\n只输出修正后的完整 JSON（字段不变），不要重新评估，不要附加解释。",
+            truncate_utf8(&first_result.text, 4000)
+        ),
+        ..Default::default()
+    }
+}
+
+pub fn validate_assessment(
     result: &super::contracts::InvocationResult,
     task_revision: u32,
 ) -> Result<TaskAssessment, String> {

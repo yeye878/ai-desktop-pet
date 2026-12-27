@@ -6,12 +6,15 @@ use crate::orchestration::contracts::{
     VerificationKind,
 };
 
-pub const POLICY_VERSION: u32 = 1;
+/// M1 起策略包含调用预算、证据来源优先与写入限制语义；版本递增用于冻结每轮运行的行为快照。
+pub const POLICY_VERSION: u32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct PolicyConfig {
     /// 串行 MVP 开关；P3 起默认开放并行（仍受等级上限与配置约束）。
     pub serial_mvp: bool,
+    pub allow_workspace_apply: bool,
+    pub allow_assessment_fallback: bool,
     pub confidence_threshold: f32,
     pub max_rework: u32,
     pub max_transient_retries: u32,
@@ -22,6 +25,8 @@ impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
             serial_mvp: false,
+            allow_workspace_apply: false,
+            allow_assessment_fallback: false,
             confidence_threshold: 0.75,
             max_rework: 2,
             max_transient_retries: 1,
@@ -36,6 +41,17 @@ pub fn score_difficulty(total: u8) -> Difficulty {
         3..=5 => Difficulty::L1,
         6..=8 => Difficulty::L2,
         _ => Difficulty::L3,
+    }
+}
+
+/// 任务级角色调用预算初值（计划 11.2 节）：L0=4、L1=8、L2=20、L3=32。
+/// 评估完成后把此前已用调用计入对应等级；纠错、重规划、返工与集成/审核共用同一预算。
+pub fn invocation_budget(difficulty: Difficulty) -> u32 {
+    match difficulty {
+        Difficulty::L0 => 4,
+        Difficulty::L1 => 8,
+        Difficulty::L2 => 20,
+        Difficulty::L3 => 32,
     }
 }
 
@@ -89,12 +105,15 @@ pub fn compute_effective_policy(
         risk,
         force_review,
         pre_review_external_actions,
+        allow_workspace_apply: config.allow_workspace_apply,
+        allow_assessment_fallback: config.allow_assessment_fallback,
         max_concurrency: cap,
         max_rework: config.max_rework,
         max_transient_retries: config.max_transient_retries,
         confidence_threshold: config.confidence_threshold,
         rule_hits,
         policy_version: POLICY_VERSION,
+        build_tag: super::build_tag().to_string(),
     }
 }
 
@@ -230,5 +249,49 @@ mod tests {
         // R1 外部写不触发前置审核链，但仍受已有授权约束。
         let p = compute_effective_policy(&a, true, &PolicyConfig::default());
         assert!(!p.pre_review_external_actions);
+    }
+
+    #[test]
+    fn invocation_budget_matches_plan_table_boundaries() {
+        // 计划 11.2：L0=4、L1=8、L2=20、L3=32。
+        assert_eq!(invocation_budget(Difficulty::L0), 4);
+        assert_eq!(invocation_budget(Difficulty::L1), 8);
+        assert_eq!(invocation_budget(Difficulty::L2), 20);
+        assert_eq!(invocation_budget(Difficulty::L3), 32);
+
+        // 四档按难度单调递增，不随评分细分跳档。
+        let order = [Difficulty::L0, Difficulty::L1, Difficulty::L2, Difficulty::L3];
+        let budgets: Vec<u32> = order.iter().copied().map(invocation_budget).collect();
+        assert_eq!(budgets, vec![4, 8, 20, 32]);
+        assert!(budgets.windows(2).all(|pair| pair[0] < pair[1]));
+        for difficulty in order {
+            assert_eq!(invocation_budget(difficulty), invocation_budget(difficulty));
+        }
+
+        // 与 score_difficulty 的分数边界映射一致。
+        assert_eq!(invocation_budget(score_difficulty(0)), 4);
+        assert_eq!(invocation_budget(score_difficulty(2)), 4);
+        assert_eq!(invocation_budget(score_difficulty(3)), 8);
+        assert_eq!(invocation_budget(score_difficulty(5)), 8);
+        assert_eq!(invocation_budget(score_difficulty(6)), 20);
+        assert_eq!(invocation_budget(score_difficulty(8)), 20);
+        assert_eq!(invocation_budget(score_difficulty(9)), 32);
+        assert_eq!(invocation_budget(score_difficulty(12)), 32);
+
+        // 最低档预算仍要覆盖评估、执行与审核等必要调用，最高档为硬上限。
+        for difficulty in order {
+            assert!(invocation_budget(difficulty) >= 4);
+            assert!(invocation_budget(difficulty) <= 32);
+        }
+    }
+
+    #[test]
+    fn policy_config_defaults_stay_compatible() {
+        let config = PolicyConfig::default();
+        assert!(!config.serial_mvp);
+        assert_eq!(config.confidence_threshold, 0.75);
+        assert_eq!(config.max_rework, 2);
+        assert_eq!(config.max_transient_retries, 1);
+        assert_eq!(config.max_concurrency, 3);
     }
 }

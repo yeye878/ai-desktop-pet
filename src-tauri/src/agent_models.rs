@@ -1,8 +1,8 @@
-//! Agent 模型目录与思考强度（claude / codex / dsh）。
+//! Agent 模型目录与思考强度（claude / codex / dsh / opencode）。
 //!
-//! 三个内置 agent 窗口的模型下拉不再依赖前端硬编码列表：这里读取本机 CLI 的
-//! 真实模型目录（dsh 走 pet-runner `--list-models`，codex 走 `codex debug models`，
-//! claude 读 `~/.claude/settings.json`），统一成前端契约结构，并按 slot 缓存 60 秒。
+//! 各内置窗口按 slot 缓存本机模型目录 60 秒。DSH 走 pet-runner `--list-models`，
+//! Codex 走 `codex debug models`，OpenCode 走 `opencode models --pure`，
+//! Claude Code 读取 `~/.claude/settings.json`。
 //!
 //! 探测失败不是命令错误：目录照常返回，只是 `error` 非空且 `models` 为空，
 //! 由 UI 决定是否提示并允许手输模型 id。
@@ -32,10 +32,10 @@ pub struct AgentModelOption {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// 仅 dsh：provider 路由 id。
+    /// DSH / OpenCode：provider 路由 id。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// 仅 dsh：provider 展示名。
+    /// DSH / OpenCode：provider 展示名。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_label: Option<String>,
     /// 后端默认思考强度 id；空串 = 无 / 未知。
@@ -69,6 +69,7 @@ pub fn slot_backend(slot: &str) -> &'static str {
         "claude" => "claude_code",
         "codex" => "codex",
         "dsh" => "dsh",
+        "opencode" => "opencode",
         _ => "",
     }
 }
@@ -126,6 +127,7 @@ fn cache_key(slot: &str) -> Result<&'static str, String> {
         "claude" => Ok("claude"),
         "codex" => Ok("codex"),
         "dsh" => Ok("dsh"),
+        "opencode" => Ok("opencode"),
         other => Err(format!("不支持的 agent 槽位：{other}")),
     }
 }
@@ -180,6 +182,7 @@ async fn probe_inner(slot: &'static str) -> Result<AgentModelCatalog, String> {
         "claude" => Ok(claude_catalog()),
         "codex" => crate::codex::model_catalog().await,
         "dsh" => crate::dsh::model_catalog().await,
+        "opencode" => crate::opencode::model_catalog().await,
         other => Err(format!("不支持的 agent 槽位：{other}")),
     }
 }

@@ -117,8 +117,14 @@ pub fn dsh_effective(
     dsh_permission(&effective_value(session_value, global_value))
 }
 
-/// 从桌宠设置库读取一个权限档位；读取失败按空值处理。
-pub async fn read_setting(app: &tauri::AppHandle, key: &str) -> String {
+/// 只读取目标后端的设置。OpenCode 沿用本机配置，没有交互授权通道。
+pub async fn backend_default(app: &tauri::AppHandle, backend: &str) -> String {
+    let key = match backend {
+        "codex" => CODEX_SANDBOX_MODE_KEY,
+        "dsh" => DSH_PERMISSION_MODE_KEY,
+        "claude_code" => CLAUDE_PERMISSION_MODE_KEY,
+        _ => return String::new(),
+    };
     let state = app.state::<crate::AppState>();
     let db = state.db.lock().await;
     db.get_setting(key).ok().flatten().unwrap_or_default()

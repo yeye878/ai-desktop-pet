@@ -910,8 +910,14 @@ mod tests {
             .arg("这是桌宠接入测试，回答简短。")
             .arg("--mcp-config")
             .arg(&config)
+            .arg("--strict-mcp-config")
             .arg("--permission-prompt-tool")
             .arg(PROMPT_TOOL)
+            .arg("--permission-prompts")
+            .arg("host")
+            // 假模型只会调用显式列出的工具，不能执行延迟工具发现。
+            .env("ENABLE_TOOL_SEARCH", "false")
+            .current_dir(&root)
             // 与产品兼容旧版 CLI 的手动档位一致，实际传 default。
             .arg("--permission-mode")
             .arg("default")

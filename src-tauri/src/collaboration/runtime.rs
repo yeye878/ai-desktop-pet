@@ -518,12 +518,12 @@ where
     let personality = state.personality.lock().await.clone();
     let profession = state.profession.lock().await.clone();
     let mut system = crate::openclaw::build_system_prompt(&personality, &profession);
-    // CLI 通过本机桥访问记忆；应用启动能力仍只属于直连后端。
+    // OpenCode 只接收记忆摘要。支持记忆桥的 CLI 可调用本机工具。
     if profile.is_some() {
         system = crate::attach_memory_prompt(system, &memory_block);
         system = crate::attach_registered_apps_prompt(system, &state).await;
     } else {
-        system = crate::attach_cli_memory_prompt(system, &memory_block, &state);
+        system = crate::attach_cli_memory_prompt(system, &memory_block, &state, &agent.backend);
     }
     system = crate::attach_custom_prompt(system, &custom_prompt);
     system = crate::attach_skill_prompt(system, skill.as_ref(), &skills, profile.is_some()).await;
@@ -579,15 +579,11 @@ async fn execute_cli(
         .map(str::trim)
         .filter(|model| !model.is_empty());
     // 角色调用没有独立会话行，权限档位直接取设置页里的后端默认值。
-    let permission_key = match backend {
-        "codex" => crate::cli_permission::CODEX_SANDBOX_MODE_KEY,
-        "dsh" => crate::cli_permission::DSH_PERMISSION_MODE_KEY,
-        _ => crate::cli_permission::CLAUDE_PERMISSION_MODE_KEY,
-    };
-    let permission = crate::cli_permission::read_setting(app, permission_key).await;
-    // Each role invocation has its own CLI context. Reconstruct it from the full
+    let permission = crate::cli_permission::backend_default(app, backend).await;
+    // Each role invocation has its own CLI context. Reconstruct it from the shared
     // transcript instead of borrowing the ordinary pet's CLI session.
     let mut child = match backend {
+        "opencode" => crate::opencode::spawn(app, None, message, system, None, model, None).await,
         "claude_code" => {
             crate::openclaw::ClaudeAdapter::new()
                 .spawn_streaming_with(
@@ -607,7 +603,7 @@ async fn execute_cli(
                 .await
         }
         "dsh" => {
-            // 角色调用不复用桌宠的 dsh 会话：上下文由完整共享记录重建。
+            // 角色调用不复用桌宠的 dsh 会话：上下文由共享记录重建。
             crate::dsh::DshAdapter::default()
                 .spawn_streaming_with(app, message, &[], system, None, model, None, None, &permission)
                 .await
@@ -640,66 +636,18 @@ async fn execute_cli(
         crate::append_session_thinking(&state, delta);
         let _ = app.emit("ai-thinking", delta);
     };
-    let read = async {
-        if backend == "dsh" {
-            let approvals: Option<Box<dyn crate::dsh::ApprovalAnswerer>> = Some(Box::new(
-                crate::dsh::UiApproval::for_session(
-                    app.clone(),
-                    cancel.clone(),
-                    session_id.clone(),
-                    crate::cli_permission::dsh_permission(&permission).auto_approve,
-                ),
-            ));
-            crate::dsh::read_stream_with_activity(
-                &mut child,
-                on_thinking,
-                |text| {
-                    if !cancel.is_cancelled() {
-                        let _ = app.emit("ai-answer-delta", serde_json::json!({ "text": text }));
-                    }
-                },
-                |tool| {
-                    if !cancel.is_cancelled() {
-                        let _ = app.emit("ai-tool-event", tool);
-                    }
-                },
-                approvals,
-            )
-            .await
-        } else if backend == "codex" {
-            crate::codex::read_stream_with_activity(
-                &mut child,
-                on_thinking,
-                |text| {
-                    if !cancel.is_cancelled() {
-                        let _ = app.emit("ai-answer-delta", serde_json::json!({ "text": text }));
-                    }
-                },
-                |tool| {
-                    if !cancel.is_cancelled() {
-                        let _ = app.emit("ai-tool-event", tool);
-                    }
-                },
-            )
-            .await
-        } else {
-            crate::openclaw::read_stream_with_activity(
-                &mut child,
-                on_thinking,
-                |text| {
-                    if !cancel.is_cancelled() {
-                        let _ = app.emit("ai-answer-delta", serde_json::json!({ "text": text }));
-                    }
-                },
-                |tool| {
-                    if !cancel.is_cancelled() {
-                        let _ = app.emit("ai-tool-event", tool);
-                    }
-                },
-            )
-            .await
-        }
+    let stream = crate::cli_launch::TurnStream {
+        app, backend, session_id: &session_id, resume: None, permission: &permission, cancel,
     };
+    let read = stream.read(&mut child, on_thinking, |text| {
+        if !cancel.is_cancelled() {
+            let _ = app.emit("ai-answer-delta", serde_json::json!({ "text": text }));
+        }
+    }, |tool| {
+        if !cancel.is_cancelled() {
+            let _ = app.emit("ai-tool-event", tool);
+        }
+    });
     let parsed = tokio::select! {
         biased;
         _ = cancel.cancelled() => None,

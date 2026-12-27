@@ -68,6 +68,7 @@ onBeforeUnmount(() => {
         <AppIcon v-if="current?.id === 'builtin-claude'" name="claude" :size="18" />
         <AppIcon v-else-if="current?.id === 'builtin-codex'" name="codex" :size="18" />
         <AppIcon v-else-if="current?.id === 'builtin-dsh'" name="dsh" :size="18" />
+        <AppIcon v-else-if="current?.id === 'builtin-opencode'" name="opencode" :size="18" />
         <AppIcon v-else :name="current?.avatar || '🤖'" :size="18" />
       </span>
       <span class="agent-picker-copy">
@@ -90,6 +91,7 @@ onBeforeUnmount(() => {
           <AppIcon v-if="agent.id === 'builtin-claude'" name="claude" :size="15" />
           <AppIcon v-else-if="agent.id === 'builtin-codex'" name="codex" :size="15" />
           <AppIcon v-else-if="agent.id === 'builtin-dsh'" name="dsh" :size="15" />
+          <AppIcon v-else-if="agent.id === 'builtin-opencode'" name="opencode" :size="15" />
           <AppIcon v-else :name="agent.avatar || '🤖'" :size="15" />
         </span>
         <span class="agent-picker-row-main">

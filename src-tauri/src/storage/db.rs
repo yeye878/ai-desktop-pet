@@ -139,8 +139,8 @@ pub const UPSERT_MEMORY_SQL: &str = "INSERT INTO pet_memory (category, key, valu
          updated_at = excluded.updated_at
      RETURNING id";
 
-/// 一个对话会话：主对话窗口（kind=main/slot=main）与三个 agent 窗口
-/// （kind=agent/slot=claude|codex|dsh）共用同一种结构。
+/// 一个对话会话：主对话窗口（kind=main/slot=main）与各 agent 窗口
+/// （kind=agent/slot=claude|codex|dsh|opencode）共用同一种结构。
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ChatSession {
     pub id: String,
@@ -161,7 +161,7 @@ pub struct ChatSession {
     /// 取值由 crate::cli_permission 归一化（claude / codex / dsh 各有自己的词汇）。
     #[serde(default)]
     pub permission: String,
-    /// 各 CLI 后端的续接会话 id：{ "claude_code": "...", "codex": "...", "dsh": "..." }。
+    /// 各 CLI 后端的续接会话 id：{ "claude_code": "...", "codex": "...", "dsh": "...", "opencode": "..." }。
     /// 只给后端用，不返回给前端。
     #[serde(default, skip_serializing)]
     pub cli_sessions: HashMap<String, String>,
@@ -1978,6 +1978,8 @@ fn is_placeholder_session_title(title: &str) -> bool {
                 | "claude"
                 | "codex"
                 | "dsh"
+                | "opencode"
+                | "OpenCode"
                 | "Claude Code"
                 | "Codex"
                 | "DeepSeek Harness"

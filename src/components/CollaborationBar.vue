@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { useChatStore } from "../stores/chat";
+defineProps<{ compact?: boolean }>();
 const chat = useChatStore();
 </script>
 
 <template>
   <div class="collaboration-bar" aria-live="polite">
-    <label class="collaboration-switch">
+    <label class="collaboration-switch" :title="compact ? '用 @ 召唤智能体，开启协同后智能体可相互交接任务' : undefined">
       <input v-model="chat.collaborationEnabled" type="checkbox" :disabled="chat.isLoading" />
       智能体协同
     </label>
-    <span v-if="!chat.collaboration">@claude / @codex / @dsh 可随时召唤；开启后允许主助理与角色互相 @ 交接。</span>
-    <template v-else>
+    <span v-if="!chat.collaboration && !compact">可点名 @claude、@codex、@dsh 或 @opencode。开启后，角色可互相交接。</span>
+    <template v-else-if="chat.collaboration">
       <strong v-if="chat.collaboration.status === 'running'">{{ chat.collaboration.active_agent?.name || '准备中' }} · {{ chat.collaboration.turn }}/{{ chat.collaboration.max_turns }}</strong>
       <span>{{ chat.collaboration.message }}</span>
       <span v-if="chat.collaboration.queued.length">等待：{{ chat.collaboration.queued.map(agent => '@' + agent.name).join(' → ') }}</span>

@@ -64,7 +64,7 @@ const showChannel = computed(() => !!currentModel.value && !!currentProvider.val
 
 const modelTitle = computed(() => {
   if (!currentModel.value) return "跟随本机默认模型与渠道";
-  return currentProvider.value ? currentProvider.value + " / " + currentModel.value : currentModel.value;
+  return currentProvider.value && props.slot !== "opencode" ? currentProvider.value + " / " + currentModel.value : currentModel.value;
 });
 
 const effortText = computed(() => (currentEffort.value ? effortLabel(currentEffort.value) : "跟随本机"));
@@ -97,7 +97,7 @@ function matchesKeyword(model: AgentModelOption): boolean {
   return text.includes(keyword.value);
 }
 
-/** dsh 按 provider 分组（组标题带渠道名与模型数）；codex/claude 没有 provider，单组不显示标题。 */
+/** DSH 和 OpenCode 按 provider 分组（组标题带渠道名与模型数）；codex/claude 没有 provider，单组不显示标题。 */
 const groups = computed<Array<{ key: string; label: string; models: AgentModelOption[] }>>(() => {
   const result: Array<{ key: string; label: string; models: AgentModelOption[] }> = [];
   for (const model of catalog.value?.models ?? []) {
@@ -247,7 +247,7 @@ function submitCustom(): void {
   if (props.disabled) return;
   const id = customDraft.value.trim();
   if (!id) return;
-  const provider = currentProvider.value;
+  const provider = props.slot === "opencode" ? id.split("/")[0] : currentProvider.value;
   activeProviderId.value = provider;
   activeModelId.value = id;
   emit("select", { model: id, provider, effort: compatibleEffort(provider, id, currentEffort.value) });
@@ -255,6 +255,7 @@ function submitCustom(): void {
 }
 
 const customPlaceholder = computed(() =>
+  props.slot === "opencode" ? "provider/model（Enter 提交）" :
   currentProvider.value ? "自定义模型 ID（" + currentProvider.value + "）…" : "自定义模型 ID…（Enter 提交）",
 );
 

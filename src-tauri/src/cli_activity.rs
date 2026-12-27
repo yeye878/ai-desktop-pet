@@ -14,6 +14,9 @@ pub struct ToolEvent {
     pub output: Option<String>,
     pub approved: Option<bool>,
     pub exit_code: Option<i64>,
+    /// completed 仅表示事件结束。保留适配器明确报告的成败，供调度验收使用。
+    #[serde(skip)]
+    pub adapter_success: Option<bool>,
     pub duration_ms: Option<u64>,
     pub changes: Option<Vec<FileChange>>,
 }
@@ -141,6 +144,7 @@ impl CliActivityParser {
                 output: Some(compact(&message)),
                 approved: None,
                 exit_code: None,
+                adapter_success: None,
                 duration_ms: None,
                 changes: None,
             })];
@@ -226,6 +230,7 @@ impl CliActivityParser {
             output,
             approved: None,
             exit_code,
+            adapter_success: item["success"].as_bool(),
             duration_ms: item["duration_ms"].as_u64(),
             changes,
         })]
@@ -340,10 +345,13 @@ impl CliActivityParser {
                             output: None,
                             approved: None,
                             exit_code: None,
+                            adapter_success: None,
                             duration_ms: None,
                             changes: None,
                         });
-                        tool.status = if block["is_error"].as_bool().unwrap_or(false) {
+                        tool.adapter_success = block["is_error"].as_bool().map(|failed| !failed);
+                        tool.exit_code = block["exit_code"].as_i64();
+                        tool.status = if tool.adapter_success == Some(false) {
                             "failed"
                         } else {
                             "completed"
@@ -380,6 +388,7 @@ impl CliActivityParser {
             output: None,
             approved: None,
             exit_code: None,
+            adapter_success: None,
             duration_ms: None,
             changes: None,
         };
@@ -526,6 +535,23 @@ mod tests {
     }
 
     #[test]
+    fn completion_without_a_reported_result_is_distinct_from_success() {
+        let mut parser = CliActivityParser::default();
+        let result = parser.codex(r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"cargo test","status":"completed"}}"#);
+        let Activity::Tool(tool) = &result[0] else { panic!() };
+        assert_eq!(tool.status, "completed");
+        assert_eq!(tool.adapter_success, None);
+        assert_eq!(tool.exit_code, None);
+
+        parser.claude(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}}"#);
+        let result = parser.claude(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"ok"}]}}"#);
+        let Activity::Tool(tool) = &result[0] else { panic!() };
+        assert_eq!(tool.adapter_success, Some(true));
+        assert_eq!(tool.exit_code, None);
+        assert!(serde_json::to_value(tool).unwrap().get("adapter_success").is_none());
+    }
+
+    #[test]
     fn claude_partial_arguments_preserve_command_and_independent_calls() {
         let mut parser = CliActivityParser::default();
         parser.claude(r#"{"type":"stream_event","event":{"type":"message_start"}}"#);
@@ -543,6 +569,8 @@ mod tests {
             panic!()
         };
         assert_eq!(tool.status, "completed");
+        assert_eq!(tool.adapter_success, None);
+        assert_eq!(tool.exit_code, None);
         parser.claude(r#"{"type":"stream_event","event":{"type":"message_start"}}"#);
         let text = parser.claude(
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"另一轮正文"}]}}"#,

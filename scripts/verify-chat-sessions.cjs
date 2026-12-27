@@ -546,13 +546,18 @@ test("较早发出的 load 响应不会覆盖较新的 load 结果", async () =>
 test("dev mock：多会话命令、session 化事件与 agent 回显", async () => {
   const mock = loadDevMock();
 
-  // 初次访问自动 seed 默认主会话 + 三个 agent 会话
+  // 初次访问自动 seed 默认主会话 + 四个 agent 会话
   const list = await mock.invoke("list_chat_sessions", {});
   assert.ok(list.filter((session) => session.slot === "main").length >= 1);
   assert.deepEqual(
-    ["claude", "codex", "dsh"].map((slot) => list.some((session) => session.slot === slot)),
-    [true, true, true],
+    ["claude", "codex", "dsh", "opencode"].map((slot) => list.some((session) => session.slot === slot)),
+    [true, true, true, true],
   );
+  const open = list.find((session) => session.slot === "opencode");
+  assert.equal(open.agent_id, "builtin-opencode");
+  const ocModels = await mock.invoke("get_agent_model_catalog", { slot: "opencode" });
+  assert.equal(ocModels.backend, "opencode");
+  assert.ok(ocModels.models.some((m) => m.id.startsWith(m.provider + "/")));
   const active = await mock.invoke("get_active_chat_session", {});
   assert.equal(active.slot, "main");
   assert.ok(list.every((session) => typeof session.message_count === "number" && typeof session.preview === "string"));
@@ -718,6 +723,8 @@ test("ChatBubble sync-chat-message 只接收当前活跃主会话的广播", () 
   const state = {
     chat,
     sessions: { activeMainId: "session-a" },
+    // ChatBubble 的 sync-chat-message 处理器会读取调度 store（活动汇总 + 模式判断）。
+    orchestration: { mode: "direct", buildRunActivity: () => [] },
     followingActivity: { value: false },
     pendingConfirm: { value: null },
     thinkingContent,
@@ -748,4 +755,3 @@ test("ChatBubble sync-chat-message 只接收当前活跃主会话的广播", () 
   handler({ payload: { role: "assistant", content: "旧格式广播" } });
   assert.equal(chat.messages.length, 2);
 });
-

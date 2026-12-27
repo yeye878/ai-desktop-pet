@@ -53,6 +53,12 @@ const skillsStore = useSkillsStore();
 const agentsStore = useAgentsStore();
 const sessions = useSessionsStore();
 const orchestration = useOrchestrationStore();
+const isAdaptiveRunning = computed(
+  () =>
+    orchestration.mode === "adaptive" &&
+    !!sessions.activeMainId &&
+    orchestration.isRunning(sessions.activeMainId),
+);
 
 type ActiveTab = "chat" | "clipboard";
 type ClipboardItem = {
@@ -323,6 +329,7 @@ const mentionItems = computed<Agent[]>(() => {
   return agentsStore.agents
     .filter((agent) => {
       if (!q) return true;
+      if (q === "cc" && agent.id === "builtin-claude") return agentsStore.findByName(query.query)?.id === agent.id;
       return [agent.name, agent.description].some((v) => v.toLowerCase().includes(q));
     })
     .slice(0, 8);
@@ -719,7 +726,7 @@ async function sendMessage() {
     await saveClipboardText(text);
     return;
   }
-  if (chat.isLoading) return;
+  if (chat.isLoading || isAdaptiveRunning.value) return;
   closeMessageMenu();
 
   const fullMessage = buildMessageWithFiles(text, files);
@@ -924,7 +931,7 @@ async function copyMessage(msg: Message) {
 
 async function resendMessage(msg: Message) {
   const text = msg.content.trim();
-  if (!text || chat.isLoading) return;
+  if (!text || chat.isLoading || isAdaptiveRunning.value) return;
   closeMessageMenu();
   activeTab.value = "chat";
   localStorage.setItem(ACTIVE_TAB_KEY, "chat");
@@ -1674,6 +1681,7 @@ function formatClipboardTime(value: string | number): string {
                 <AppIcon v-else-if="msg.agent.id === 'builtin-claude' || msg.agent.name.toLowerCase() === 'claude'" name="claude" :size="12" />
                 <AppIcon v-else-if="msg.agent.id === 'builtin-codex' || msg.agent.name.toLowerCase() === 'codex'" name="codex" :size="12" />
                 <AppIcon v-else-if="msg.agent.id === 'builtin-dsh' || msg.agent.name.toLowerCase() === 'dsh'" name="dsh" :size="12" />
+                <AppIcon v-else-if="msg.agent.id === 'builtin-opencode' || msg.agent.name.toLowerCase() === 'opencode'" name="opencode" :size="12" />
                 <AppIcon v-else :name="msg.agent.avatar || '🤖'" :size="12" />
               </span>
               <span class="msg-agent-name">{{ msg.agent.name }}</span>
@@ -1700,7 +1708,7 @@ function formatClipboardTime(value: string | number): string {
               @contextmenu.prevent.stop
             >
               <button type="button" @click="copyMessage(msg)">复制</button>
-              <button type="button" :disabled="chat.isLoading" @click="resendMessage(msg)">重新发送</button>
+              <button type="button" :disabled="chat.isLoading || isAdaptiveRunning" @click="resendMessage(msg)">重新发送</button>
             </div>
           </div>
 
@@ -1900,6 +1908,7 @@ function formatClipboardTime(value: string | number): string {
             <AppIcon v-if="agent.id === 'builtin-claude'" name="claude" :size="14" />
             <AppIcon v-else-if="agent.id === 'builtin-codex'" name="codex" :size="14" />
             <AppIcon v-else-if="agent.id === 'builtin-dsh'" name="dsh" :size="14" />
+            <AppIcon v-else-if="agent.id === 'builtin-opencode'" name="opencode" :size="14" />
             <AppIcon v-else :name="agent.avatar || '🤖'" :size="14" />
           </span>
           <span class="mention-main">
@@ -1974,7 +1983,7 @@ function formatClipboardTime(value: string | number): string {
       />
       <button
         class="send-btn"
-        :disabled="(!input.trim() && pendingFiles.length === 0) || (activeTab === 'chat' && chat.isLoading)"
+        :disabled="(!input.trim() && pendingFiles.length === 0) || (activeTab === 'chat' && (chat.isLoading || isAdaptiveRunning))"
         @click="sendMessage"
       >
         <svg v-if="activeTab === 'chat'" width="18" height="18" viewBox="0 0 24 24" fill="none">

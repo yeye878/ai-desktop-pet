@@ -15,7 +15,7 @@ import {
 /**
  * 自定义会话选择器：多窗格标题栏与空窗格共用的会话下拉，替代原生 <select>。
  * 原生 select 只能显示 title || agent_name，未命名会话在三个 agent 槽位里都只剩
- * claude/codex/dsh，完全无法区分；这里用 Teleport 弹层展示分组、消息数、相对时间、
+ * claude/codex/dsh/opencode，完全无法区分；这里用 Teleport 弹层展示分组、消息数、相对时间、
  * 运行状态与内容预览，并支持搜索、键盘操作与完整的无障碍属性。
  */
 const props = withDefaults(
@@ -76,6 +76,7 @@ function avatarIcon(session: ChatSession | undefined): string {
   if (!session || session.slot === "main") return "brand-pet";
   if (session.agent_id === "builtin-claude" || session.slot === "claude") return "claude";
   if (session.agent_id === "builtin-codex" || session.slot === "codex") return "codex";
+  if (session.agent_id === "builtin-opencode" || session.slot === "opencode") return "opencode";
   if (session.agent_id === "builtin-dsh" || session.slot === "dsh") return "dsh";
   return session.agent_avatar || "🤖";
 }

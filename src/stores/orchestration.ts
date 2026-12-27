@@ -66,6 +66,9 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
   let listeners: UnlistenFn[] = [];
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   const pendingRefresh = new Set<string>();
+  let generation = 0;
+  const binding = new Map<string, number>();
+  const seenEvents = new Map<string, number>();
 
   async function loadMode() {
     try {
@@ -80,7 +83,24 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
   }
 
   async function refresh(runId: string) {
+    const atStart = generation;
     const snapshot = await api.getRun(runId);
+    if (generation !== atStart || snapshot.run_id !== runId) return;
+    const previous = runs[runId];
+    if (previous && (previous.state_revision > snapshot.state_revision ||
+      (previous.state_revision === snapshot.state_revision && previous.latest_seq > snapshot.latest_seq))) return;
+    if (!api.isInFlightState(snapshot.state)) {
+      for (const stream of streamsByRun[runId] ?? []) {
+        if (stream.status !== "running") continue;
+        const invocation = snapshot.invocations?.find((item) => item.invocation_id === stream.invocationId);
+        stream.status = invocation?.finished_at_ms && !invocation.error ? "completed" : "failed";
+        for (const item of stream.items) {
+          if (item.kind === "tool" && item.tool.status === "running") item.tool.status = "interrupted";
+        }
+      }
+    }
+    // 整份快照替换（不做字段挑选）：plan / reason_code / remaining_invocations / invocations
+    // 等新诊断字段随 refresh 与事件触发的刷新一起保留；旧后端缺这些可选字段时由组件回退。
     runs[runId] = snapshot;
   }
 
@@ -127,7 +147,10 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
 
   function applyActivityEvent(payload: OrchestrationActivityEvent) {
     if (!payload?.run_id || !payload?.invocation_id) return;
+    const current = runs[payload.run_id];
+    if (current && !api.isInFlightState(current.state)) return;
     const entry = ensureStream(payload);
+    if (entry.status !== "running") return;
     if (payload.kind === "started") {
       entry.status = "running";
       return;
@@ -156,7 +179,7 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
     }
     if (payload.kind === "failed") {
       entry.status = "failed";
-      entry.error = payload.text || undefined;
+      entry.error = payload.text ? api.redactSensitiveText(payload.text) : undefined;
       for (const item of entry.items) {
         if (item.kind === "tool" && !["completed", "denied", "skipped", "failed", "interrupted", "notice"].includes(item.tool.status)) {
           item.tool.status = "interrupted";
@@ -167,6 +190,10 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
 
   function applyLifecycleEvent(payload: OrchestrationEvent) {
     if (!payload?.run_id) return;
+    if (typeof payload.seq === "number") {
+      if ((seenEvents.get(payload.run_id) ?? -1) >= payload.seq) return;
+      seenEvents.set(payload.run_id, payload.seq);
+    }
     if (payload.type === "assessment.completed") {
       const p = payload.payload ?? {};
       handoffByRun[payload.run_id] = {
@@ -196,7 +223,8 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
     }
     for (const stream of list) {
       const roleLabel = api.ROLE_KIND_LABELS[stream.roleKind] ?? stream.roleKind;
-      if (stream.roleKind === "work" || stream.roleKind === "integrate" || stream.roleKind === "review") {
+      if (stream.roleKind === "work" || stream.roleKind === "integrate" ||
+          stream.roleKind === "review" || stream.roleKind === "validate") {
         const backendLabel = api.BACKEND_LABELS[stream.backend] ?? stream.backend;
         if (stream.items.length) {
           combined.appendThinking(`\n[${roleLabel} · ${stream.agentName} (${backendLabel})]\n`);
@@ -215,8 +243,13 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
   /** 窗口重载/断线后：列表 + 快照 + seq 补齐。 */
   async function bindSession(sessionId: string) {
     if (!sessionId) return;
+    const previous = activeBySession[sessionId];
+    const request = (binding.get(sessionId) ?? 0) + 1;
+    binding.set(sessionId, request);
+    const atStart = generation;
     try {
       const list = await api.listRuns(sessionId);
+      if (generation !== atStart || request !== binding.get(sessionId) || activeBySession[sessionId] !== previous) return;
       if (list.length) {
         activeBySession[sessionId] = list[0].run_id;
         await refresh(list[0].run_id);
@@ -229,6 +262,12 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
   }
 
   function clearSessions() {
+    generation++;
+    binding.clear();
+    seenEvents.clear();
+    pendingRefresh.clear();
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = null;
     Object.keys(activeBySession).forEach((key) => delete activeBySession[key]);
     Object.keys(runs).forEach((key) => delete runs[key]);
     Object.keys(streamsByRun).forEach((key) => delete streamsByRun[key]);
@@ -260,10 +299,12 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
     );
     listeners.push(
       await listen<{ run_id: string; session_id?: string }>("orchestration-run-finished", ({ payload }) => {
-        if (payload.session_id && payload.run_id) {
+        if (payload.session_id && payload.run_id && !activeBySession[payload.session_id]) {
           activeBySession[payload.session_id] = payload.run_id;
         }
-        scheduleRefresh(payload.run_id);
+        if (payload.run_id) {
+          void refresh(payload.run_id).catch(() => scheduleRefresh(payload.run_id));
+        }
       }),
     );
     listeners.push(
@@ -293,20 +334,56 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
 
   function isRunning(sessionId: string): boolean {
     const run = activeRun(sessionId);
-    return !!run && !api.TERMINAL_STATES.includes(run.state);
+    return !!run && api.isInFlightState(run.state);
   }
 
-  async function cancel(runId: string) {
-    const snapshot = runs[runId];
-    await api.cancelRun(runId, snapshot?.state_revision ?? 0);
+  async function cancel(runId: string): Promise<boolean> {
+    if (!runs[runId]) {
+      await refresh(runId).catch(() => {});
+    }
+    let ok = await api.cancelRun(runId, runs[runId]?.state_revision ?? 0);
+    for (let attempt = 0; !ok && attempt < 2; attempt += 1) {
+      const latest = await api.getRun(runId).catch(() => null);
+      if (!latest) break;
+      runs[runId] = latest;
+      if (api.TERMINAL_STATES.includes(latest.state)) break;
+      ok = await api.cancelRun(runId, latest.state_revision);
+    }
     await refresh(runId).catch(() => scheduleRefresh(runId));
+    return ok;
   }
 
   async function resume(runId: string) {
-    const snapshot = runs[runId];
-    const result = await api.resumeRun(runId, snapshot?.state_revision ?? 0);
-    activeBySession[snapshot?.session_id ?? ""] = result.run_id;
-    scheduleRefresh(result.run_id);
+    const atStart = generation;
+    const run = runs[runId];
+    if (!run || (run.state !== "blocked" && run.state !== "interrupted")) {
+      throw new Error("仅受阻或中断的任务可重新执行");
+    }
+    const sessionId = run.session_id;
+    let result: { task_id: string; run_id: string; previous_run_id: string };
+    try {
+      result = await api.resumeRun(runId, run.state_revision);
+    } catch (err) {
+      // 刷新过期状态后由用户重新核对，禁止按新版本自动重跑。
+      if (generation === atStart) {
+        await refresh(runId).catch(() => {
+          if (generation === atStart) scheduleRefresh(runId);
+        });
+        if (generation === atStart && activeBySession[sessionId] === runId) {
+          await bindSession(sessionId);
+        }
+      }
+      throw err;
+    }
+    if (generation !== atStart) return result;
+    if (!activeBySession[sessionId] || activeBySession[sessionId] === runId) {
+      activeBySession[sessionId] = result.run_id;
+    }
+    for (const id of [runId, result.run_id]) {
+      void refresh(id).catch(() => {
+        if (generation === atStart) scheduleRefresh(id);
+      });
+    }
     return result;
   }
 

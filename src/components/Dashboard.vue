@@ -7,6 +7,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import CustomPixelPetWorkshop from "./CustomPixelPetWorkshop.vue";
 import CodexConnection from "./CodexConnection.vue";
 import DshConnection from "./DshConnection.vue";
+import OpenCodeConnection from "./OpenCodeConnection.vue";
 import AgentPermissionControl from "./AgentPermissionControl.vue";
 import AgentActivity from "./AgentActivity.vue";
 import AgentModelPicker from "./AgentModelPicker.vue";
@@ -136,15 +137,16 @@ const sessions = useSessionsStore();
 const sessionRuntime = useSessionRuntimeStore();
 const orchestration = useOrchestrationStore();
 
-// === 多会话 / 三个 agent 独立对话窗口 ===
+// === 多会话 / 四个 agent 独立对话窗口 ===
 type AgentWindowSlot = Exclude<ChatSlot, "main">;
 const SLOT_WINDOW_LABELS: Record<AgentWindowSlot, string> = {
   claude: "Claude Code",
   codex: "Codex",
   dsh: "DeepSeek Harness",
+  opencode: "OpenCode",
 };
-/** 侧边栏子项用固定图标区分三个窗口；窗口 header 优先用 agent 自己的头像。 */
-const SLOT_WINDOW_ICONS: Record<AgentWindowSlot, string> = { claude: "claude", codex: "codex", dsh: "dsh" };
+/** 侧边栏子项用固定图标区分各窗口；窗口 header 优先用 agent 自己的头像。 */
+const SLOT_WINDOW_ICONS: Record<AgentWindowSlot, string> = { claude: "claude", codex: "codex", dsh: "dsh", opencode: "opencode" };
 const CHAT_SLOT_STORAGE_KEY = "dash.chat-slot";
 const AGENT_WINDOW_PREF_PREFIX = "dash.agent-window.";
 const AGENT_SESSION_STORAGE_PREFIX = "dash.agent-session.";
@@ -156,7 +158,7 @@ function writeStoredValue(key: string, value: string) {
   try { localStorage.setItem(key, value); } catch { /* WebView 可能禁用 storage。 */ }
 }
 function isAgentWindowSlot(value: unknown): value is AgentWindowSlot {
-  return value === "claude" || value === "codex" || value === "dsh";
+  return AGENT_SLOTS.some((slot) => slot === value);
 }
 function readStoredChatSlot(): ChatSlot {
   const raw = readStoredValue(CHAT_SLOT_STORAGE_KEY);
@@ -190,12 +192,14 @@ const agentWindowPrefs = reactive<Record<AgentWindowSlot, AgentWindowPreference>
   claude: readStoredWindowPreference("claude"),
   codex: readStoredWindowPreference("codex"),
   dsh: readStoredWindowPreference("dsh"),
+  opencode: readStoredWindowPreference("opencode"),
 });
 /** 每个 agent 窗口最近一次模型目录：底部信息条用它把 model id 解析成展示名 + 渠道。 */
 const agentCatalogs = reactive<Record<AgentWindowSlot, AgentModelCatalog | null>>({
   claude: null,
   codex: null,
   dsh: null,
+  opencode: null,
 });
 async function ensureAgentCatalog(slot: AgentWindowSlot) {
   if (agentCatalogs[slot]) return;
@@ -208,6 +212,7 @@ const agentSessionIds = reactive<Record<AgentWindowSlot, string>>({
   claude: readStoredValue(`${AGENT_SESSION_STORAGE_PREFIX}claude`),
   codex: readStoredValue(`${AGENT_SESSION_STORAGE_PREFIX}codex`),
   dsh: readStoredValue(`${AGENT_SESSION_STORAGE_PREFIX}dsh`),
+  opencode: readStoredValue(`${AGENT_SESSION_STORAGE_PREFIX}opencode`),
 });
 const sessionError = ref("");
 const creatingSession = ref(false);
@@ -287,6 +292,7 @@ const backendOptions = [
   { id: "claude_code", label: "Claude Code", short: "Claude", icon: "claude", desc: "本机 Claude Code CLI，可读写文件、执行命令" },
   { id: "codex", label: "Codex", short: "Codex", icon: "codex", desc: "本机 Codex CLI，默认在工作目录沙箱内执行" },
   { id: "dsh", label: "DeepSeek Harness", short: "DSH", icon: "dsh", desc: "本机 DeepSeek Harness，复用本机登录与模型" },
+  { id: "opencode", label: "OpenCode", short: "OpenCode", icon: "opencode", desc: "使用本机 OpenCode 模型与权限，需确认的操作会被拒绝" },
   { id: "direct_api", label: "直连 API", short: "API", icon: "api", desc: "OpenAI 兼容接口，内置文件、搜索、记忆等工具" },
 ] as const;
 function backendLabel(id: string) {
@@ -857,6 +863,7 @@ const currentModelLabel = computed(() => {
   if (backendType.value === "direct_api") {
     return apiConfig.value.model || "未选择模型";
   }
+  if (backendType.value === "opencode") return "OpenCode / 本机配置";
   if (backendType.value === "dsh") return currentModel.value || "DeepSeek Harness / 本机配置";
   return currentModel.value || (backendType.value === "codex" ? "Codex / 本机配置" : "Claude Code");
 });
@@ -873,6 +880,7 @@ const recentMemories = computed(() => memories.value.slice(0, 5));
 const currentExecutionModeLabel = computed(() => {
   if (backendType.value === "codex") return "Codex";
   if (backendType.value === "dsh") return "DeepSeek Harness";
+  if (backendType.value === "opencode") return "OpenCode";
   if (backendType.value !== "direct_api") return "Claude Code";
   return apiExecutionModeLabel.value;
 });
@@ -891,7 +899,7 @@ const contextUsageLabel = computed(() => {
 });
 
 const dashSlashQuery = computed(() => {
-  if (chat.isLoading || !isMainSlot.value) return null;
+  if (paneIsLoading.value || !isMainSlot.value) return null;
   return slashQueryFromInput(chatInput.value);
 });
 const dashSlashItems = computed<DashSlashPickerItem[]>(() => {
@@ -928,7 +936,7 @@ const showDashSlashMenu = computed(
 
 // === @ 提及智能体 ===
 const dashMentionQuery = computed(() => {
-  if (chat.isLoading || !isMainSlot.value) return null;
+  if (paneIsLoading.value || !isMainSlot.value) return null;
   return mentionQueryFromInput(chatInput.value);
 });
 const dashMentionItems = computed<Agent[]>(() => {
@@ -938,6 +946,7 @@ const dashMentionItems = computed<Agent[]>(() => {
   return agentsStore.agents
     .filter((agent) => {
       if (!q) return true;
+      if (q === "cc" && agent.id === "builtin-claude") return agentsStore.findByName(query.query)?.id === agent.id;
       return [agent.name, agent.description].some((v) => v.toLowerCase().includes(q));
     })
     .slice(0, 8);
@@ -1010,6 +1019,7 @@ function agentFilterCount(filter: "all" | "custom" | "builtin") {
 function agentBackendLabel(agent: Agent) {
   if (agent.backend === "codex") return "本机 Codex";
   if (agent.backend === "dsh") return "本机 DeepSeek Harness";
+  if (agent.backend === "opencode") return "本机 OpenCode";
   if (agent.backend === "claude_code") return "本机 Claude Code";
   return "直连 API";
 }
@@ -1031,6 +1041,7 @@ function openAgentsPage() {
 async function configureBuiltinAgent(agent: Agent) {
   const command = agent.backend === "codex"
     ? "open_codex_config"
+    : agent.backend === "opencode" ? "open_opencode_config"
     : agent.backend === "dsh" ? "open_dsh_config" : "open_claude_config";
   try {
     await invoke(command);
@@ -1093,6 +1104,11 @@ async function saveAgentDraft() {
   }
   if (/\s|@/.test(name)) {
     agentSaveError.value = "名字不能包含空格或 @（名字会用于对话中的 @ 提及）";
+    return;
+  }
+  if (agentDraft.value.backend === "opencode" && agentDraft.value.model.trim()
+    && !/^[^\s/]+\/\S+$/.test(agentDraft.value.model.trim())) {
+    agentSaveError.value = "请填写完整的 provider/model，或留空使用 OpenCode 默认模型。";
     return;
   }
   try {
@@ -2391,7 +2407,16 @@ const currentSession = computed<ChatSession | undefined>(() => {
 // 有 sessionId 的两种布局都显示同一个运行时；旧版无 session_id 事件沿用主对话兼容状态。
 const currentRuntime = computed(() => currentSessionId.value ? sessionRuntime.peek(currentSessionId.value) : undefined);
 const paneMessages = computed<Message[]>(() => currentRuntime.value?.messages ?? (isMainSlot.value ? chat.messages : []));
-const paneIsLoading = computed(() => currentRuntime.value?.turn.loading ?? (isMainSlot.value ? chat.isLoading : false));
+const isAdaptiveRunning = computed(
+  () =>
+    isMainSlot.value &&
+    orchestration.mode === "adaptive" &&
+    !!sessions.activeMainId &&
+    orchestration.isRunning(sessions.activeMainId),
+);
+const paneIsLoading = computed(
+  () => isAdaptiveRunning.value || (currentRuntime.value?.turn.loading ?? (isMainSlot.value ? chat.isLoading : false)),
+);
 const paneThinking = computed(() => currentRuntime.value?.turn.thinking ?? (isMainSlot.value ? thinkingContent.value : ""));
 const paneActivityItems = computed<AgentActivityItem[]>(() => currentRuntime.value?.turn.activity.items ?? (isMainSlot.value ? chat.activity.items : []));
 const paneSessions = computed<ChatSession[]>(() =>
@@ -2422,20 +2447,14 @@ const currentAgentIdentity = computed<{ id: string; name: string; avatar: string
 const currentAgentBackend = computed(() => {
   const slot = agentSlot.value;
   if (!slot) return "";
-  return slot === "codex" ? "codex" : slot === "dsh" ? "dsh" : "claude_code";
+  return slot === "claude" ? "claude_code" : slot;
 });
 /** 多窗格看板：会话所属后端（主会话跟随全局后端，独立窗口固定跟随槽位）。 */
 function paneSessionBackend(sessionId: string): string {
   const session = sessions.find(sessionId);
   if (!session) return "";
   if (session.slot === "main") return backendType.value;
-  return session.slot === "codex"
-    ? "codex"
-    : session.slot === "dsh"
-      ? "dsh"
-      : session.slot === "claude"
-        ? "claude_code"
-        : "";
+  return session.slot === "claude" ? "claude_code" : session.slot;
 }
 const currentAgentCatalog = computed(() =>
   agentSlot.value ? agentCatalogs[agentSlot.value] : null,
@@ -2855,6 +2874,13 @@ async function sendAgentWindowMessage() {
 }
 
 async function abortCurrentTurn() {
+  if (isAdaptiveRunning.value && sessions.activeMainId) {
+    const activeRun = orchestration.activeRun(sessions.activeMainId);
+    if (activeRun) {
+      await orchestration.cancel(activeRun.run_id);
+      return;
+    }
+  }
   const id = currentSessionId.value;
   if (id && sessionRuntime.peek(id)) {
     await sessionRuntime.abort(id);
@@ -4364,6 +4390,7 @@ ttsPlayer.stop();
                       <AppIcon v-else-if="msg.agent.id === 'builtin-claude'" name="claude" :size="12" />
                       <AppIcon v-else-if="msg.agent.id === 'builtin-codex'" name="codex" :size="12" />
                       <AppIcon v-else-if="msg.agent.id === 'builtin-dsh'" name="dsh" :size="12" />
+                      <AppIcon v-else-if="msg.agent.id === 'builtin-opencode'" name="opencode" :size="12" />
                       <AppIcon v-else :name="msg.agent.avatar || '🤖'" :size="12" />
                     </span>
                     <span class="dash-msg-agent-name">{{ msg.agent.name }}</span>
@@ -4443,6 +4470,7 @@ ttsPlayer.stop();
                       <AppIcon v-if="agent.id === 'builtin-claude'" name="claude" :size="14" />
                       <AppIcon v-else-if="agent.id === 'builtin-codex'" name="codex" :size="14" />
                       <AppIcon v-else-if="agent.id === 'builtin-dsh'" name="dsh" :size="14" />
+                      <AppIcon v-else-if="agent.id === 'builtin-opencode'" name="opencode" :size="14" />
                       <AppIcon v-else :name="agent.avatar || '🤖'" :size="14" />
                     </span>
                     <span class="dash-mention-main">
@@ -4633,6 +4661,7 @@ ttsPlayer.stop();
                     <AppIcon v-else-if="currentAgentIdentity.id === 'builtin-claude'" name="claude" :size="20" />
                     <AppIcon v-else-if="currentAgentIdentity.id === 'builtin-codex'" name="codex" :size="20" />
                     <AppIcon v-else-if="currentAgentIdentity.id === 'builtin-dsh'" name="dsh" :size="20" />
+                    <AppIcon v-else-if="currentAgentIdentity.id === 'builtin-opencode'" name="opencode" :size="20" />
                     <AppIcon v-else :name="currentAgentIdentity.avatar || '🤖'" :size="20" />
                   </div>
                   <div class="dash-aside-hero-main">
@@ -5096,6 +5125,7 @@ ttsPlayer.stop();
                         <AppIcon v-if="agent.id === 'builtin-claude'" name="claude" :size="24" />
                         <AppIcon v-else-if="agent.id === 'builtin-codex'" name="codex" :size="24" />
                         <AppIcon v-else-if="agent.id === 'builtin-dsh'" name="dsh" :size="24" />
+                        <AppIcon v-else-if="agent.id === 'builtin-opencode'" name="opencode" :size="24" />
                         <AppIcon v-else :name="agent.avatar || '🤖'" :size="24" />
                       </span>
                       <div class="dash-agent-card-main">
@@ -5245,6 +5275,7 @@ ttsPlayer.stop();
                           <option value="claude_code">本机 Claude Code</option>
                           <option value="codex">本机 Codex</option>
                           <option value="dsh">本机 DeepSeek Harness</option>
+                          <option value="opencode">本机 OpenCode</option>
                         </select>
                       </div>
                       <template v-if="agentDraft.backend === 'direct_api'">
@@ -5261,6 +5292,11 @@ ttsPlayer.stop();
                           <p class="dash-agent-field-hint">留空则跟随所选 API 配置。</p>
                         </div>
                       </template>
+                      <div v-else-if="agentDraft.backend === 'opencode'" class="dash-form-group">
+                        <label for="agent-oc-model">OpenCode 模型</label>
+                        <input id="agent-oc-model" v-model="agentDraft.model" type="text" placeholder="provider/model" maxlength="200" />
+                        <p class="dash-agent-field-hint">留空跟随本机配置。可在终端运行 opencode models 查看完整 ID。</p>
+                      </div>
                       <div v-else class="dash-agent-local-note">
                         <AppIcon name="prompt-terminal" :size="16" />
                         <p>登录、模型与本地权限由对应后端的配置统一管理。</p>
@@ -5675,7 +5711,7 @@ ttsPlayer.stop();
                     <header class="sys-section-head">
                       <div>
                         <h2 class="sys-section-title">选择 AI 后端</h2>
-                        <p class="sys-section-desc">主对话和桌宠聊天使用这里选中的后端；Claude Code / Codex / DSH 三个 agent 窗口固定使用各自的本机 CLI，不受这里影响。</p>
+                        <p class="sys-section-desc">主对话和桌宠聊天使用这里选中的后端；Claude Code、Codex、DSH 和 OpenCode 独立窗口各自使用本机 CLI。</p>
                       </div>
                     </header>
                     <div class="sys-backend-grid" role="radiogroup" aria-label="AI 后端">
@@ -5729,6 +5765,11 @@ ttsPlayer.stop();
                       </div>
                     </header>
                     <CodexConnection :model-saved="modelSaved" :show-permission="false" @reset="resetModel" />
+                  </section>
+
+                  <section v-else-if="backendType === 'opencode'" class="dash-card sys-section">
+                    <header class="sys-section-head"><h2 class="sys-section-title">OpenCode 连接</h2></header>
+                    <OpenCodeConnection :model-saved="modelSaved" @reset="resetModel" />
                   </section>
 
                   <section v-else-if="backendType === 'dsh'" class="dash-card sys-section">
@@ -6136,7 +6177,7 @@ ttsPlayer.stop();
                     <header class="sys-section-head">
                       <div>
                         <h2 class="sys-section-title">本机 CLI 默认权限</h2>
-                        <p class="sys-section-desc">主对话使用对应后端时、以及三个 agent 窗口的默认档位；单个会话可以在聊天栏里单独覆盖。</p>
+                        <p class="sys-section-desc">Claude Code、Codex 和 DSH 可在聊天栏调整单个会话的权限。OpenCode 遵循本机权限，需要交互确认的请求会被拒绝。</p>
                       </div>
                     </header>
                     <div class="sys-permission-stack">

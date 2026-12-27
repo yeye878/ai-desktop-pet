@@ -106,8 +106,9 @@ const server = http.createServer((request, response) => {
 
     const memoryRequested = userText.includes('USE_MEMORY')
     const memoryCalled = messages.some(message => Array.isArray(message.content) && message.content.some(block => block.type === 'tool_use' && block.name?.endsWith('__save_memory')))
-    const useMemory = hasToolResult && memoryRequested && !memoryCalled
     const memoryTool = (parsed.tools || []).find(tool => tool.name?.endsWith('__save_memory'))?.name
+    // A missing MCP tool must fail the bridge assertion promptly, never loop on a fabricated tool.
+    const useMemory = hasToolResult && memoryRequested && !memoryCalled && Boolean(memoryTool)
     if (!hasToolResult || useMemory) {
       // 请求一次 Bash 调用：这正是需要授权、会走 --permission-prompt-tool 的场景。
       sse(response, 'content_block_start', {
@@ -116,7 +117,7 @@ const server = http.createServer((request, response) => {
         content_block: {
           type: 'tool_use',
           id: useMemory ? 'toolu_pet_memory' : 'toolu_pet_1',
-          name: useMemory ? (memoryTool || 'missing_memory_tool') : pickShellTool(parsed.tools),
+          name: useMemory ? memoryTool : pickShellTool(parsed.tools),
           input: {}
         }
       })

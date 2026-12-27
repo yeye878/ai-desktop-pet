@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
 const baseUrl = process.env.ORCH_BASE_URL || 'http://127.0.0.1:1443';
 const output = path.join(process.env.TEMP || process.cwd(), 'pet-orchestration-qa');
 fs.mkdirSync(output, { recursive: true });
@@ -21,6 +21,25 @@ fs.mkdirSync(output, { recursive: true });
     assert.equal(await page.locator('.orch-mode-option.active').textContent(), '智能调度');
     // 互斥：自由协同条隐藏。
     assert.equal(await page.locator('.collaboration-bar').count(), 0);
+
+    const settings = page.locator('.orch-options');
+    await page.locator('.orch-options-trigger').click();
+    const checkboxes = settings.getByRole('checkbox');
+    await checkboxes.last().waitFor();
+    assert.equal(await checkboxes.count(), 2);
+    assert.equal(await checkboxes.first().isChecked(), false);
+    assert.equal(await checkboxes.last().isChecked(), false);
+    await checkboxes.first().check();
+    await settings.locator('select').selectOption('direct_api');
+    assert.equal(await checkboxes.count(), 1);
+    await settings.getByRole('button', { name: '保存设置' }).click();
+    await settings.waitFor({ state: 'hidden' });
+    await page.locator('.orch-options-trigger').click();
+    await settings.locator('select').waitFor();
+    assert.equal(await settings.locator('select').inputValue(), 'direct_api');
+    await settings.locator('select').selectOption('auto');
+    assert.equal(await checkboxes.first().isChecked(), false);
+    await settings.getByRole('button', { name: '保存设置' }).click();
 
     // 困难任务：必经评估 + 独立审核。
     await page.locator('.dash-chat-input').fill('修复记忆库的 bug');
@@ -59,6 +78,32 @@ fs.mkdirSync(output, { recursive: true });
     await runningCard.getByRole('button', { name: '停止' }).click();
     await runningCard.getByText('已取消').first().waitFor();
 
+    await page.locator('.dash-chat-input').fill('审核这句文案，待我确认');
+    await page.locator('.dash-chat-send-btn').click();
+    await card.getByRole('button', { name: '核对并验收' }).waitFor();
+    assert.equal(await card.getByRole('button', { name: '重新执行' }).count(), 0);
+    await card.getByRole('button', { name: '核对并验收' }).click();
+    await detail.locator('.orch-confirm-text').waitFor();
+    assert.match(await detail.locator('.orch-confirm-text').innerText(), /审核这句文案，待我确认/);
+    await detail.getByText('请核对文案语气').waitFor();
+    await page.screenshot({ path: path.join(output, 'confirmation.png') });
+    await detail.getByRole('button', { name: '确认验收文本' }).click();
+    await detail.locator('.orch-confirmation').waitFor({ state: 'detached' });
+    await detail.getByRole('button', { name: '关闭' }).click();
+    await card.locator('.orch-task-note.ok').waitFor();
+
+    await page.locator('.dash-chat-input').fill('模拟草稿受阻');
+    await page.locator('.dash-chat-send-btn').click();
+    await card.getByRole('button', { name: '放弃' }).waitFor();
+    await card.getByRole('button', { name: '查看详情' }).click();
+    await detail.locator('.orch-drafts code').waitFor();
+    assert.equal(await detail.locator('.orch-drafts code').innerText(), 'mock/work-1');
+    assert.equal(await detail.locator('.orch-confirmation').count(), 0);
+    await detail.getByRole('button', { name: '关闭' }).click();
+    await card.getByRole('button', { name: '重新执行' }).click();
+    await card.getByRole('button', { name: '停止' }).waitFor();
+    await card.getByRole('button', { name: '放弃' }).click();
+    await card.getByText('已取消').first().waitFor();
     assert.deepEqual(errors, []);
     console.log('orchestration browser qa ok');
   } finally {

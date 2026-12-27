@@ -3,8 +3,8 @@ import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-/** 控制台里的对话窗口槽位：主对话 + 三个内置 CLI agent 窗口。 */
-export type ChatSlot = "main" | "claude" | "codex" | "dsh";
+/** 控制台里的对话窗口槽位：主对话 + 四个内置 CLI agent 窗口。 */
+export type ChatSlot = "main" | "claude" | "codex" | "dsh" | "opencode";
 export type ChatSessionKind = "main" | "agent";
 
 export interface ChatSession {
@@ -47,21 +47,22 @@ export interface BindSessionPatch {
   reasoningEffort?: string;
 }
 
-/** 三个 agent 窗口的默认内置角色 id（与后端 builtin_agents 对齐）。 */
+/** 四个 agent 窗口的默认内置角色 id（与后端 builtin_agents 对齐）。 */
 export const SLOT_DEFAULT_AGENT: Record<Exclude<ChatSlot, "main">, string> = {
   claude: "builtin-claude",
   codex: "builtin-codex",
   dsh: "builtin-dsh",
+  opencode: "builtin-opencode",
 };
 
-export const AGENT_SLOTS: Array<Exclude<ChatSlot, "main">> = ["claude", "codex", "dsh"];
+export const AGENT_SLOTS: Array<Exclude<ChatSlot, "main">> = ["claude", "codex", "dsh", "opencode"];
 
 function sortSessions(items: ChatSession[]): ChatSession[] {
   return [...items].sort((left, right) => right.updated_at - left.updated_at);
 }
 
 /**
- * 会话列表 store。主对话与三个 agent 窗口共用；后端 chat_sessions 是唯一事实来源。
+ * 会话列表 store。主对话与四个 agent 窗口共用；后端 chat_sessions 是唯一事实来源。
  * 任何窗口的新建/改名/删除都会通过 chat-sessions-changed 事件同步到这里。
  */
 export const useSessionsStore = defineStore("sessions", () => {

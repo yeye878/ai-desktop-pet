@@ -6,9 +6,9 @@ A local AI desktop pet built with Tauri, Vue, Rust, and Canvas. It provides a sm
 
 - Desktop pet with multiple character/rendering modes
 - Chat dashboard with streaming AI responses and tool traces
-- Independent per-agent conversation windows (Claude Code / Codex / DeepSeek Harness) with per-session history, model overrides and session management
-- Local Claude Code, Codex, and DeepSeek Harness CLI backends with conversation continuity
-- Per-session permission presets for the three local CLIs (follow local config, ask every time, auto-approve, or full access), settable right in the conversation
+- Four local CLI backends with independent conversation windows, per-session history, model selection and resume IDs for Claude Code, Codex, DeepSeek Harness and OpenCode
+- Sequential role handoffs and dependency-aware task scheduling with explicit worker assignments
+- Per-session permission controls for Claude Code, Codex and DeepSeek Harness. OpenCode follows its local non-interactive policy.
 - Direct API profiles for OpenAI-compatible chat/completions APIs
 - Local SQLite storage for conversation history, memories, clipboard items, and scheduled tasks
 - Weather bar and daily weather greeting with a fallback weather provider
@@ -30,7 +30,7 @@ A local AI desktop pet built with Tauri, Vue, Rust, and Canvas. It provides a sm
 - Windows 10/11
 - Node.js 22 or newer
 - Rust 1.77 or newer
-- Optional: a Claude Code CLI, a local Codex CLI, a local DeepSeek Harness (`dsh`) CLI, or an OpenAI-compatible API provider, depending on the backend mode you use
+- Optional backends include Claude Code, Codex, DeepSeek Harness (`dsh`), OpenCode v1 (`opencode`) and OpenAI-compatible API profiles. Install the ones you use.
 
 ## Development
 
@@ -78,21 +78,24 @@ Run `npm run verify:dsh-backend` to check the whole DSH path offline: it boots t
 
 Weather defaults to a wttr.in-compatible endpoint and falls back to a secondary provider for supported Chinese city names when wttr.in is unavailable.
 
-Create roles in **智能体工坊** and choose each role's backend (Direct API, local Claude Code, local Codex, or local DeepSeek Harness). API roles can select their own saved provider profile and model. The built-in `@claude`, `@codex` and `@dsh` roles are always available, regardless of the pet's selected backend; their cards provide login/configuration controls.
+### OpenCode
 
-Mention roles with a space before the task, for example `@claude 审查方案，需要修改时交给 codex 实现` or `@周报助手 @代码助手 一起分析`. Each directly mentioned role is queued immediately; to let one role decide when to delegate, mention only that first role. Each role executes independently and posts its own attributed message. Before every invocation, the role receives all messages and quoted content from the current conversation in chronological order, including the other roles' newest replies. The shared transcript excludes private thinking and is not silently limited to the latest 50 messages. CLI role invocations reconstruct their own context from this transcript instead of sharing the ordinary pet's resumed CLI session.
+The adapter targets [OpenCode v1.19.5](https://github.com/anomalyco/opencode/blob/v1.19.5/packages/opencode/src/cli/cmd/run.ts). If you need the tested version, install it with `npm install -g opencode-ai@1.19.5`. Use `opencode auth login` if your provider requires login and check `opencode models`. Open **系统设置 → AI 后端与模型 → OpenCode** to check the version and workspace, or use its own conversation window without changing your main backend. A successful version check confirms CLI discovery only.
 
-**智能体协同** is enabled by default in both chat windows. In this mode, a role can request another role's help by writing a standalone line such as `@codex 根据审查意见修复代码`, and the recipient can later write `@claude 复核修改结果`. Requests run through a sequential queue so each role sees earlier results. Quoted text, code examples and incidental mentions do not trigger handoffs. Turning the switch off still executes the roles directly mentioned by the user, while disabling automatic role-to-role handoffs.
+The pet sends UTF-8 input to `opencode run --format json --thinking --pure`. Sessions resume by explicit ID. The adapter disables external plugins and never passes `--auto`. Local rules can allow actions, and interactive approval requests are denied in this mode. The pet can supply a memory summary. Its memory tools and approval dialog are unavailable to OpenCode. Check the local rules before using tools on a real project.
 
-The chat displays the current worker and queue. Stop cancels the current invocation and remaining jobs. One collaboration is limited to 12 invocations and four per role to prevent loops; the status bar reports when a limit is reached, and the user can send another request to continue. A failed role posts its error under its own name while the other queued roles continue. Existing roles are migrated to the Direct API backend without losing their settings. Legacy custom roles named `claude`, `codex` or `dsh` remain callable by `@<role-id>`; newly created roles must use other names.
+### Working with several agents
 
-Role and active-skill tool grants apply only to that role's current Direct API invocation; plan mode blocks tool execution. Explicit API profiles keep their own execution settings. Local CLI roles use their own CLI permission controls. The AI role generator uses the configured Direct API connection.
+In **智能体工坊**, create a role with a local CLI or a Direct API profile. Mention built-ins as `@claude`, `@codex`, `@dsh` or `@opencode` with whitespace after each name. `@cc` also selects Claude Code when no custom role already has that name or ID. Legacy roles sharing a built-in name remain addressable by their own ID.
 
-**对话互动** has an expandable sub-list with three independent conversation windows — Claude Code, Codex and DeepSeek Harness — alongside the main chat. Each window keeps its own message list, can switch its bound agent, and stores a per-session model override that is passed to the local CLI (`--model` for Claude Code, `-m` for Codex, `--model` for the DSH runner); leaving it empty follows the local CLI configuration. Direct API roles instead take a model override for their profile.
+- **自由协同** queues the named roles in order. Each reads the shared chat, including previous replies and excluding private reasoning. Older messages may be omitted to fit the context budget. When handoffs are enabled, a role can delegate on a standalone line such as `@opencode 复核边界条件`. Quotes and fenced examples do not trigger handoffs. The queue allows up to 12 invocations in total and four per role. Stop cancels the active turn and pending work.
+- **智能调度** plans work for two to four explicitly named roles. Every named worker must receive an assignment. Dependencies carry verified snapshots of upstream results. Updates invalidate dependent results and leave unrelated work intact. Configure a read-only assessment channel through Claude Code or Direct API. CLI work can produce isolated drafts, and applying changes to the main workspace is off by default.
 
-Every window keeps a session list in the right sidebar: create a session, switch between sessions, reopen old ones, rename or delete them. The main chat window has the same list. Sessions live in SQLite (`chat_sessions` plus `chat_history.session_id`), and each session remembers its own CLI resume ids, so switching back to an older session continues that session's context instead of replaying the shared one. `@` mentions, role handoffs and collaboration stay in the main chat; the three dedicated windows run a single agent turn without collaboration.
+For a practical example and test matrix, see the [four-CLI collaboration guide in Chinese](docs/orchestration/four-cli-collaboration.md).
 
-Run `npm run verify:multi-agent` for mention routing, reply identity and cross-window store regression checks, `npm run verify:chat-sessions` for the multi-session store / dev-mock regression checks, and `cargo test --lib` from `src-tauri/` for backend tests.
+**对话互动** provides the main chat and four dedicated windows. Each window has its own session list. You can change the bound agent, select a model, reopen an older thread, rename it or delete it. OpenCode model overrides use the full `provider/model` ID. Leaving the override empty follows the backend defaults. SQLite stores history and resume IDs per session. Role mentions and handoffs are handled in the main chat. Each dedicated window runs one agent per turn.
+
+Run `npm run verify:multi-agent` and `npm run verify:chat-sessions` for routing and session tests, or `cargo test --manifest-path src-tauri/Cargo.toml --lib` for backend tests. With all four CLIs and the Rust dependencies installed, `npm run verify:cli-team` runs the real clients against local mock providers. It needs access to loopback sockets.
 
 ## Repository Hygiene
 

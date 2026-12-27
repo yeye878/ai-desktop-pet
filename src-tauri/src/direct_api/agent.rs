@@ -3,7 +3,7 @@ use crate::direct_api::api_client::{
     call_chat_completions_non_stream, call_chat_completions_stream, is_responses_sse_event,
     looks_like_sse, parse_responses_non_stream, parse_sse_to_non_stream_result,
     AccumulatedToolCall, ChatCompletionChunk, DirectApiConfig, ResponsesSseAccumulator,
-    SseParser, UserAttachment, Utf8ChunkDecoder,
+    SseParser, StreamRequestError, UserAttachment, Utf8ChunkDecoder,
 };
 use crate::direct_api::tools::{execute_tool, tool_definitions_for};
 use crate::storage::ChatMessage;
@@ -177,23 +177,59 @@ fn aborted_error(full_text: &str, full_thinking: &str) -> crate::agent_turn::Tur
     crate::agent_turn::TurnError::aborted(full_text, full_thinking)
 }
 
+/// 退避：服务端给出 Retry-After 时优先遵守，否则指数退避（2s、4s、8s、16s）。
+fn retry_delay(attempt: u32, retry_after_ms: Option<u64>) -> Duration {
+    match retry_after_ms {
+        Some(ms) => Duration::from_millis(ms),
+        None => Duration::from_secs(2u64.pow(attempt.min(4))),
+    }
+}
+
+/// 请求层是否重试：只看结构化 retryable 与尝试次数，不解析错误文本。
+fn should_retry_request(error: &StreamRequestError, attempt: u32, max_attempts: u32) -> bool {
+    error.is_retryable() && attempt < max_attempts
+}
+
+fn turn_error_from_request(
+    error: &StreamRequestError,
+    prefix: &str,
+    thinking: &str,
+    partial_text: &str,
+    attempts_used: u32,
+    tool_execution_started: bool,
+) -> crate::agent_turn::TurnError {
+    crate::agent_turn::TurnError::classified(
+        format!("{prefix}{}", error.message),
+        thinking,
+        error.kind,
+        error.status_code,
+        error.retry_after_ms,
+    )
+    .with_retryable(error.retryable)
+    .with_partial_text(partial_text)
+    .with_attempts(attempts_used)
+    .with_tool_execution(tool_execution_started)
+}
+
 /// 两次流式尝试之间的退避等待（2s、4s、8s、16s），期间可以被取消。
 async fn wait_before_retry(
     app_handle: &tauri::AppHandle,
     cancel: &tokio_util::sync::CancellationToken,
     attempt: u32,
+    max_attempts: u32,
+    retry_after_ms: Option<u64>,
     reason: &str,
     full_text: &str,
     full_thinking: &str,
     policy: &crate::orchestration::executor::TurnPolicy,
 ) -> Result<(), crate::agent_turn::TurnError> {
-    let delay = Duration::from_secs(2u64.pow(attempt.min(4)));
+    let delay = retry_delay(attempt, retry_after_ms);
     let notice = format!(
-        "\n[连接中断：{}。{} 秒后重试（{}/{}）]\n",
+        "\n[连接中断：{}。{:.1} 秒后重试（{}/{}）]\n",
         reason,
-        delay.as_secs(),
+        delay.as_secs_f32(),
         attempt,
-        MAX_STREAM_ATTEMPTS - 1
+        max_attempts.saturating_sub(1)
     );
     if policy.emit_chat_events {
         let _ = app_handle.emit("ai-thinking", &notice);
@@ -453,6 +489,7 @@ async fn execute_direct_api_turn_inner(
     policy: &crate::orchestration::executor::TurnPolicy,
 ) -> Result<crate::agent_turn::TurnOutput, crate::agent_turn::TurnError> {
     let state = app_handle.state::<AppState>();
+    let session_id = effective_turn_session(&state, policy);
     let delegated_attachments = if allow_delegation {
         attachments.clone()
     } else {
@@ -532,7 +569,7 @@ async fn execute_direct_api_turn_inner(
                 let result = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(aborted_error(&full_text, &full_thinking)),
-                    result = call_chat_completions_non_stream(&state.http_client, &config, &api_messages, tools) => result,
+                    result = call_chat_completions_non_stream(&state.http_client, &config, &api_messages, tools, &session_id) => result,
                 };
                 match result {
                     Ok(result) => {
@@ -560,17 +597,22 @@ async fn execute_direct_api_turn_inner(
                         }
                     }
                     Err(e) => {
-                        return Err(crate::agent_turn::TurnError::failed(
-                            format!("API 请求失败: {e}"),
+                        return Err(turn_error_from_request(
+                            &e,
+                            "API 请求失败: ",
                             &full_thinking,
-                        )
-                        .with_partial_text(&full_text));
+                            &full_text,
+                            1,
+                            false,
+                        ));
                     }
                 }
             }
             "auto" | _ => {
                 let mut raw_buffer = String::new();
                 let mut attempt: u32 = 0;
+                let max_stream_attempts = policy.stream_attempt_limit();
+                let mut interruption: Option<(String, crate::agent_turn::TurnErrorKind)> = None;
 
                 loop {
                     attempt += 1;
@@ -586,21 +628,24 @@ async fn execute_direct_api_turn_inner(
                     let request = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(aborted_error(&full_text, &full_thinking)),
-                        request = call_chat_completions_stream(&state.http_client, &config, &api_messages, tools.clone()) => request,
+                        request = call_chat_completions_stream(&state.http_client, &config, &api_messages, tools.clone(), &session_id) => request,
                     };
                     let res = match request {
                         Ok(res) => res,
                         Err(error) => {
                             // 401 / 400 / 413 这类配置错误重试多少次都一样，直接报错，不再白等 30 秒。
-                            if error.retryable && attempt < MAX_STREAM_ATTEMPTS {
-                                wait_before_retry(&app_handle, &cancel, attempt, &error.message, &full_text, &full_thinking, policy).await?;
+                            if should_retry_request(&error, attempt, max_stream_attempts) {
+                                wait_before_retry(&app_handle, &cancel, attempt, max_stream_attempts, error.retry_after_ms, &error.message, &full_text, &full_thinking, policy).await?;
                                 continue;
                             }
-                            return Err(crate::agent_turn::TurnError::failed(
-                                format!("API 请求失败: {}", error.message),
+                            return Err(turn_error_from_request(
+                                &error,
+                                "API 请求失败: ",
                                 &full_thinking,
-                            )
-                            .with_partial_text(&full_text));
+                                &full_text,
+                                attempt,
+                                !accumulated_tool_calls.is_empty(),
+                            ));
                         }
                     };
 
@@ -613,7 +658,6 @@ async fn execute_direct_api_turn_inner(
                     let mut done = false;
                     let mut stream_finished = false;
                     let mut received_any = false;
-                    let mut interruption = None;
                     let mut last_tool_index: Option<usize> = None;
 
                     loop {
@@ -655,13 +699,18 @@ async fn execute_direct_api_turn_inner(
                                     is_recoverable_stream_error(&message),
                                     message
                                 );
-                                interruption = Some(format!("流式读取失败: {message}"));
+                                let kind = if error.is_timeout() {
+                                    crate::agent_turn::TurnErrorKind::Timeout
+                                } else {
+                                    crate::agent_turn::TurnErrorKind::Network
+                                };
+                                interruption = Some((format!("流式读取失败: {message}"), kind));
                                 break;
                             }
                             Err(_) => {
-                                interruption = Some(format!(
-                                    "超过 {} 秒没有收到新数据",
-                                    idle_limit.as_secs()
+                                interruption = Some((
+                                    format!("超过 {} 秒没有收到新数据", idle_limit.as_secs()),
+                                    crate::agent_turn::TurnErrorKind::Timeout,
                                 ));
                                 break;
                             }
@@ -690,34 +739,39 @@ async fn execute_direct_api_turn_inner(
                         }
                     }
 
-                    if let Some(reason) = interruption {
+                    if let Some((reason, interruption_kind)) = interruption.take() {
                         let attempt_content =
                             (full_text.len() - text_mark) + (full_thinking.len() - thinking_mark);
                         let partial_tool_calls = !accumulated_tool_calls.is_empty();
                         // 内容太少，或者工具调用参数被截断：回滚本次尝试，整轮重来。
                         if (attempt_content < RETRY_CONTENT_THRESHOLD || partial_tool_calls)
-                            && attempt < MAX_STREAM_ATTEMPTS
+                            && attempt < max_stream_attempts
                         {
                             full_text.truncate(text_mark);
                             full_thinking.truncate(thinking_mark);
                             turn_text.clear();
                             accumulated_tool_calls.clear();
-                            wait_before_retry(&app_handle, &cancel, attempt, &reason, &full_text, &full_thinking, policy).await?;
+                            wait_before_retry(&app_handle, &cancel, attempt, max_stream_attempts, None, &reason, &full_text, &full_thinking, policy).await?;
                             continue;
                         }
                         if partial_tool_calls {
                             return Err(crate::agent_turn::TurnError::failed(
-                                format!("{reason}：工具调用参数不完整，重试 {attempt} 次后仍失败，已停止"),
+                                format!("{reason}：工具调用参数不完整，共尝试 {attempt} 次后仍失败，已停止"),
                                 &full_thinking,
                             )
-                            .with_partial_text(&full_text));
+                            .with_kind(interruption_kind)
+                            .with_partial_text(&full_text)
+                            .with_attempts(attempt)
+                            .with_tool_execution(true));
                         }
                         if turn_text.trim().is_empty() {
                             return Err(crate::agent_turn::TurnError::failed(
-                                format!("{reason}，重试 {attempt} 次后仍没有收到回复"),
+                                format!("{reason}，共尝试 {attempt} 次后仍没有收到回复"),
                                 &full_thinking,
                             )
-                            .with_partial_text(&full_text));
+                            .with_kind(interruption_kind)
+                            .with_partial_text(&full_text)
+                            .with_attempts(attempt));
                         }
                         // 已经收到较多正文：保留下来，并明确标注可能不完整（以前是悄悄当成完整回复）。
                         let note = format!("\n\n[⚠️ {reason}，以上回复可能不完整，可以发送「继续」]");
@@ -1105,7 +1159,6 @@ async fn execute_direct_api_turn_inner(
                     }
                     output = execute_tool(&tc_name, &tc_args, &config.search_provider) => output,
                 };
-                crate::orchestration::executor::record_tool_evidence(&tc_name, &tc_args, &output);
                 let output_for_event = tool_output_for_log(&output);
                 report_tool_event(
                     &app_handle,
@@ -2095,6 +2148,7 @@ fn report_tool_event(
                 output: output.map(|value| compact_for_event(value, 3000)),
                 approved,
                 exit_code: None,
+                adapter_success: None,
                 duration_ms: None,
                 changes: None,
             },

@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
 const baseUrl = process.env.SESSION_BASE_URL || 'http://127.0.0.1:1443';
 const output = path.join(process.env.TEMP || process.cwd(), 'pet-session-layout-qa');
 fs.mkdirSync(output, { recursive: true });

@@ -71,7 +71,7 @@ type MockWeatherConfig = {
   location: string;
   api_url: string;
 };
-type MockChatSlot = "main" | "claude" | "codex" | "dsh";
+type MockChatSlot = "main" | "claude" | "codex" | "dsh" | "opencode";
 type MockChatSession = {
   id: string;
   title: string;
@@ -126,6 +126,7 @@ let mockAgents: MockAgent[] = [
     { name: "claude", label: "Claude Code", backend: "claude_code" },
     { name: "codex", label: "Codex", backend: "codex" },
     { name: "dsh", label: "DeepSeek Harness", backend: "dsh" },
+    { name: "opencode", label: "OpenCode", backend: "opencode" },
   ].map(({ name, label, backend }) => ({
     id: `builtin-${name}`, name, avatar: "⌘", description: `本机 ${label} 独立智能体`,
     system_prompt: "独立执行，读取共享会话。", model: "", backend,
@@ -361,8 +362,8 @@ function mockWeatherInfo(location = weatherConfig.location) {
 
 const mockPetState = { state: "idle", happiness: 0.2, energy: 64 };
 
-// === 多会话 / 三个 agent 窗口的内存版数据（浏览器、无 Tauri 环境用） ===
-const MOCK_AGENT_SLOTS: Array<Exclude<MockChatSlot, "main">> = ["claude", "codex", "dsh"];
+// === 多会话 / 四个 agent 窗口的内存版数据（浏览器、无 Tauri 环境用） ===
+const MOCK_AGENT_SLOTS: Array<Exclude<MockChatSlot, "main">> = ["claude", "codex", "dsh", "opencode"];
 let mockChatSessions: MockChatSession[] = [];
 let mockChatMessages: MockChatMessage[] = [];
 let mockActiveMainSessionId = "";
@@ -378,7 +379,7 @@ function nowSeconds() {
 
 function normalizeMockSlot(value: unknown): MockChatSlot {
   const slot = String(value || "main").trim();
-  return slot === "claude" || slot === "codex" || slot === "dsh" ? slot : "main";
+  return slot === "claude" || slot === "codex" || slot === "dsh" || slot === "opencode" ? slot : "main";
 }
 
 function mockSlotAgent(slot: Exclude<MockChatSlot, "main">): MockAgentIdentity {
@@ -522,7 +523,7 @@ function seedMockChatState() {
   appendMockChatMessage(
     main.id,
     "assistant",
-    "预览模式已就绪：主对话和 claude / codex / dsh 三个窗口各自保存独立的会话与历史。",
+    "预览模式已就绪：主对话和 Claude Code / Codex / DSH / OpenCode 四个窗口各自保存独立的会话与历史。",
     { created_at: now - 60 },
   );
   MOCK_AGENT_SLOTS.forEach((slot, index) => {
@@ -632,7 +633,7 @@ type MockAgentModelOption = {
   id: string;
   name: string;
   description?: string;
-  /** 仅 dsh：provider 路由 id / 展示名。 */
+  /** DSH / OpenCode：provider 路由 id / 展示名。 */
   provider?: string;
   provider_label?: string;
   default_effort: string;
@@ -659,6 +660,16 @@ type MockAgentModelCatalog = {
  */
 function mockAgentModelCatalog(slot: string): MockAgentModelCatalog {
   const fetchedAt = Date.now();
+  if (slot === "opencode") {
+    return {
+      slot, backend: slot, local_provider: "", local_model: "", local_model_label: "",
+      local_effort: "", error: "", fetched_at: fetchedAt,
+      models: ["local", "studio"].map((provider) => ({
+        id: provider + "/mock-code", name: "mock-code", provider, provider_label: provider,
+        default_effort: "", efforts: [],
+      })),
+    };
+  }
   if (slot === "dsh") {
     const opendesginEfforts: MockAgentEffortOption[] = [
       { id: "off", name: "Off", description: "关闭思考" },
@@ -895,7 +906,13 @@ function mockAgentModelCatalog(slot: string): MockAgentModelCatalog {
 
 // ===== 智能调度 mock（浏览器 dev 模式）=====
 let mockOrchestrationMode: "direct" | "collaborative" | "adaptive" = "direct";
+let mockOrchestrationOptions = {
+  read_only_channel: "auto",
+  allow_assessment_fallback: false,
+  allow_workspace_apply: false,
+};
 interface MockOrchRun {
+  reason_code?: string;
   task_id: string;
   session_id: string;
   original_request: string;
@@ -1064,7 +1081,7 @@ function scheduleMockOrchRun(run: MockOrchRun) {
     emitAct("work-1", "work", `inv-${run.run_id}-work`, workerId, workerName, workerAvatar, workerBackend, "completed");
     setNode("work-1", "completed");
     run.usage_stats.agent_invocations += 1;
-    run.artifacts.push({ artifact_set_id: `art-${run.run_id}`, revision: 1, content_hash: "mockhash0001", known_limitations: [] });
+    run.artifacts.push({ artifact_set_id: `art-${run.run_id}`, task_revision: 1, revision: 1, content_hash: "mockhash0001", known_limitations: [] });
     mockOrchEvent(run, "artifact.published", { artifact_set_id: `art-${run.run_id}`, revision: 1 }, "work-1");
     mockOrchTransition(run, "validating", "", "run.validating");
   });
@@ -1092,6 +1109,27 @@ function scheduleMockOrchRun(run: MockOrchRun) {
       setNode("review-final", "completed");
       mockOrchEvent(run, "review.completed", { verdict: "pass", artifact_revision: 1 }, "review-final");
     }
+    if (run.original_request.includes("待我确认")) {
+      run.state = "waiting_input";
+      run.state_revision += 1;
+      run.reason_code = "user_confirmation_required";
+      run.status_message = "请在任务详情中核对文本并确认验收";
+      mockOrchEvent(run, "run.waiting_input", {
+        reason_code: run.reason_code, text_only: true,
+        criteria: ["tone"], requirements: ["请核对文案语气"],
+        task_revision: 1, artifact_set_id: run.artifacts[0].artifact_set_id,
+        artifact_revision: 1, artifact_hash: run.artifacts[0].content_hash,
+      });
+      void emit("orchestration-run-finished", { run_id: run.run_id, session_id: run.session_id, state: run.state, text: run.status_message });
+      return;
+    }
+    if (run.original_request.includes("模拟草稿受阻")) {
+      mockOrchEvent(run, "workspace.drafts_retained", { draft_paths: [{ node_id: "work-1", path: "mock/work-1" }] });
+      run.reason_code = "workspace_apply_disabled";
+      mockOrchTransition(run, "blocked", "自动回写已关闭，已保留草稿", "run.blocked");
+      void emit("orchestration-run-finished", { run_id: run.run_id, session_id: run.session_id, state: run.state, text: run.status_message });
+      return;
+    }
     run.final_artifact_set_id = `art-${run.run_id}`;
     mockOrchTransition(run, "succeeded", "验收通过", "run.succeeded");
     void emit("sync-chat-message", {
@@ -1117,6 +1155,11 @@ function handleMockCommand(cmd: string, args: MockPayload) {
   }
 
   switch (cmd) {
+    case "get_orchestration_options":
+      return { ...mockOrchestrationOptions };
+    case "set_orchestration_options":
+      mockOrchestrationOptions = { ...mockOrchestrationOptions, ...args?.options as typeof mockOrchestrationOptions };
+      return { ...mockOrchestrationOptions };
     case "get_orchestration_mode":
       return mockOrchestrationMode;
     case "set_orchestration_mode": {
@@ -1164,15 +1207,35 @@ function handleMockCommand(cmd: string, args: MockPayload) {
       void emit("orchestration-run-finished", { run_id: run.run_id, session_id: run.session_id, state: "cancelled", text: "" });
       return true;
     }
+    case "confirm_orchestration_text": {
+      const run = mockOrchRuns[String(args?.runId)];
+      const version = run?.artifacts[0];
+      if (run?.state !== "waiting_input" || run.state_revision !== args?.expectedRevision
+        || version?.artifact_set_id !== args.artifactSetId || version?.revision !== args.artifactRevision
+        || version?.content_hash !== args.artifactHash) throw new Error("待确认的版本已变化");
+      run.final_artifact_set_id = String(version.artifact_set_id);
+      run.reason_code = undefined;
+      mockOrchTransition(run, "succeeded", "已确认文本，验收通过", "run.succeeded");
+      void emit("sync-chat-message", { session_id: run.session_id, role: "assistant", content: run.finalText, orchestration_run_id: run.run_id });
+      void emit("orchestration-run-finished", { run_id: run.run_id, session_id: run.session_id, state: "succeeded", text: run.finalText });
+      return null;
+    }
     case "get_orchestration_artifact": {
       const run = Object.values(mockOrchRuns).find((r) => r.artifacts.some((a) => a.artifact_set_id === readArg(args, "artifactSetId", "artifact_set_id", "")));
-      return { manifest: run?.artifacts[0] ?? null, items: [{ id: "reply", content: run?.finalText ?? "" }] };
+      return { manifest: run?.artifacts[0] ?? null, delivery_text: run?.finalText, items: [{ id: "reply", content: run?.finalText ?? "" }] };
     }
     case "resume_orchestrated_run": {
       const previous = String(readArg(args, "runId", "run_id", ""));
       const old = mockOrchRuns[previous];
-      const run = createMockOrchRun(old?.original_request ?? "恢复任务", old?.session_id ?? "session-default");
+      if (!old || old.state_revision !== args?.expectedRevision || !["blocked", "interrupted"].includes(old.state)) {
+        throw new Error("任务状态已变化，请刷新后核对当前任务");
+      }
+      old.timers.forEach(clearTimeout);
+      old.reason_code = undefined;
+      mockOrchTransition(old, "cancelled", "已重新执行", "run.cancelled");
+      const run = createMockOrchRun(old.original_request, old.session_id);
       scheduleMockOrchRun(run);
+      void emit("orchestration-run-started", { session_id: run.session_id, task_id: run.task_id, run_id: run.run_id });
       return { task_id: run.task_id, run_id: run.run_id, previous_run_id: previous };
     }
     case "amend_orchestrated_task":
@@ -1180,7 +1243,7 @@ function handleMockCommand(cmd: string, args: MockPayload) {
     case "answer_orchestration_interaction":
       throw new Error("当前版本请通过补充要求（amend）回应澄清");
     case "get_agent_model_catalog": {
-      // 浏览器 dev 模式没有真实后端探测，直接返回三 slot 夹具；force 刷新同样返回夹具。
+      // 浏览器 dev 模式没有真实后端探测，直接返回四个窗口的夹具；force 刷新同样返回夹具。
       const slot = readArg(args, "slot", "slot", "dsh").trim() || "dsh";
       return mockAgentModelCatalog(slot);
     }
@@ -1429,6 +1492,7 @@ function handleMockCommand(cmd: string, args: MockPayload) {
     case "check_and_send_weather":
       return weatherConfig.enabled;
     case "get_current_model":
+      if (backendType === "opencode") return "OpenCode / 本机配置";
       if (backendType === "codex") return "Codex / 本机配置";
       if (backendType === "dsh") return "DeepSeek Harness / 本机配置";
       return "Claude Code / preview";
@@ -1474,6 +1538,10 @@ function handleMockCommand(cmd: string, args: MockPayload) {
         message: "预览模式：已连接本机 Codex。",
       };
     case "open_codex_config":
+      return null;
+    case "check_opencode_status":
+      return { installed: true, version: "1.19.5 / preview", executable: "opencode.exe", workspace: "opencode-workspace", error: "" };
+    case "open_opencode_config":
       return null;
     case "check_dsh_status":
       return {

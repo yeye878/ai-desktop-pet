@@ -1,5 +1,5 @@
 //! 智能调度候选智能体目录与节点路由。
-//! 统一纳管：主助理（main）、内置专职智能体（claude / codex / dsh）以及智能体工坊自定义智能体。
+//! 统一纳管：主助理（main）、内置专职智能体（claude / codex / dsh / opencode）以及智能体工坊自定义智能体。
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -58,9 +58,7 @@ fn backend_availability(
     api_profile_id: &str,
     has_default_direct: bool,
     profile_ids: &HashSet<String>,
-    claude_ok: bool,
-    codex_ok: bool,
-    dsh_ok: bool,
+    cli_status: &[(&str, bool, &str)],
 ) -> (bool, String) {
     match backend {
         "direct_api" => {
@@ -76,28 +74,11 @@ fn backend_availability(
                 (false, "绑定的 API 配置不存在".into())
             }
         }
-        "claude_code" => {
-            if claude_ok {
-                (true, String::new())
-            } else {
-                (false, "本机未检测到 Claude Code CLI".into())
-            }
-        }
-        "codex" => {
-            if codex_ok {
-                (true, String::new())
-            } else {
-                (false, "本机未检测到 Codex CLI".into())
-            }
-        }
-        "dsh" => {
-            if dsh_ok {
-                (true, String::new())
-            } else {
-                (false, "本机未检测到 DeepSeek Harness CLI".into())
-            }
-        }
-        other => (false, format!("不支持的后端：{other}")),
+        other => match cli_status.iter().find(|(id, _, _)| *id == other) {
+            Some((_, true, _)) => (true, String::new()),
+            Some((_, false, name)) => (false, format!("本机未检测到 {name} CLI")),
+            None => (false, format!("不支持的后端：{other}")),
+        },
     }
 }
 
@@ -120,18 +101,19 @@ pub async fn discover_candidates(
         (custom, profiles)
     };
     let profile_ids: HashSet<String> = profiles.into_iter().map(|p| p.id).collect();
-    let claude_ok = crate::openclaw::is_cli_available(app.path().resource_dir().ok().as_deref());
-    let codex_ok = crate::codex::is_cli_available();
-    let dsh_ok = crate::dsh::is_cli_available();
+    let cli_status = [
+        ("claude_code", crate::openclaw::is_cli_available(app.path().resource_dir().ok().as_deref()), "Claude Code"),
+        ("codex", crate::codex::is_cli_available(), "Codex"),
+        ("dsh", crate::dsh::is_cli_available(), "DeepSeek Harness"),
+        ("opencode", crate::opencode::is_cli_available(), "OpenCode"),
+    ];
 
     let (main_avail, main_reason) = backend_availability(
         &main_backend,
         "",
         has_default_direct,
         &profile_ids,
-        claude_ok,
-        codex_ok,
-        dsh_ok,
+        &cli_status,
     );
     let mut candidates = vec![CandidateAgent {
         id: MAIN_AGENT_ID.into(),
@@ -155,9 +137,7 @@ pub async fn discover_candidates(
             &agent.api_profile_id,
             has_default_direct,
             &profile_ids,
-            claude_ok,
-            codex_ok,
-            dsh_ok,
+            &cli_status,
         );
         candidates.push(CandidateAgent {
             id: agent.id,
@@ -201,7 +181,10 @@ pub fn resolve_mentioned_ids(candidates: &[CandidateAgent], mentions: &[String])
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
     for mention in mentions {
-        if let Some(found) = candidates.iter().find(|c| matches_agent_ref(c, mention)) {
+        let cc = mention.trim().trim_start_matches('@').eq_ignore_ascii_case("cc")
+            && !candidates.iter().any(|a| a.id.eq_ignore_ascii_case("cc") || a.name.eq_ignore_ascii_case("cc"));
+        let target = if cc { "builtin-claude" } else { mention };
+        if let Some(found) = candidates.iter().find(|c| matches_agent_ref(c, target)) {
             if seen.insert(found.id.clone()) {
                 ids.push(found.id.clone());
             }
@@ -248,7 +231,7 @@ pub fn format_roster_for_prompt(candidates: &[CandidateAgent], mentioned_ids: &[
             .collect();
         if !names.is_empty() {
             lines.push(format!(
-                "【用户显式指定执行者】本任务用户 @ 指定了：{}。请优先把执行节点分配给该智能体（仍须遵守必需的独立审核规则）。",
+                "【用户显式指定执行者】本任务用户 @ 指定了：{}。执行节点只能分配给这些角色。多人时每人至少一个节点，逐节点填写 assigned_agent_id，按实际交接顺序声明 dependencies。审核与集成不抵扣指定角色的工作。",
                 names.join("、")
             ));
         }
@@ -263,6 +246,12 @@ pub fn resolve_assigned_agent(
     mentioned_ids: &[String],
     fallback_backend: &str,
 ) -> CandidateAgent {
+    // ID 优先于显示名，避免同名角色截走已校验的分派。
+    if let Some(agent) = preferred_id.and_then(|id| candidates.iter().find(|c| {
+        c.available && c.id == id && (mentioned_ids.is_empty() || mentioned_ids.contains(&c.id))
+    })) {
+        return agent.clone();
+    }
     if !mentioned_ids.is_empty() {
         if let Some(pref) = preferred_id {
             if let Some(found) = candidates
@@ -374,6 +363,7 @@ mod tests {
         let list = sample_candidates();
         let mentioned = resolve_mentioned_ids(&list, &["@Claude".into()]);
         assert_eq!(mentioned, vec!["builtin-claude"]);
+        assert_eq!(resolve_mentioned_ids(&list, &["@cc".into(), "Claude".into()]), mentioned);
         let chosen = resolve_assigned_agent(&list, Some("main"), &mentioned, "direct_api");
         assert_eq!(chosen.id, "builtin-claude");
     }

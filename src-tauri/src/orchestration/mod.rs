@@ -1,11 +1,13 @@
 //! 智能调度模式（adaptive）：任务评估、执行分配、独立验收与返工。
-//! 设计见 docs/adaptive-task-orchestration-plan.md；MVP = P0–P2 串行闭环。
+//! 设计见 docs/orchestration/improvement-plan.md，支持并行工作节点与定向返工。
 //! 模型提出建议，程序执行约束；feature flag 默认关闭（orchestration_mode=direct）。
 
 pub mod agents;
 pub mod artifacts;
 pub mod contracts;
 pub mod executor;
+pub(crate) mod diagnostics;
+pub mod options;
 pub mod persistence;
 pub mod planner;
 pub mod policy;
@@ -19,7 +21,7 @@ pub mod workspace;
 
 use futures_util::FutureExt;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use tauri::{Emitter, Manager};
 use tokio_util::sync::CancellationToken;
@@ -31,6 +33,11 @@ use registry::InvocationRegistry;
 pub const MODE_DIRECT: &str = "direct";
 pub const MODE_COLLABORATIVE: &str = "collaborative";
 pub const MODE_ADAPTIVE: &str = "adaptive";
+/// 构建标记：构建时设置 ORCH_BUILD_ID 时使用该值，否则为「包版本+local」。
+/// 写入策略快照与每条调用记录，便于把失败归因到具体构建；不伪造提交哈希。
+pub fn build_tag() -> &'static str {
+    option_env!("ORCH_BUILD_ID").unwrap_or(concat!(env!("CARGO_PKG_VERSION"), "+local"))
+}
 
 #[derive(Clone, Default)]
 pub struct StartOptions {
@@ -45,6 +52,98 @@ pub struct Service {
     pub registry: Arc<InvocationRegistry>,
     pub artifacts: artifacts::ArtifactStore,
     handles: StdMutex<HashMap<String, CancellationToken>>,
+}
+
+pub fn select_review_backend(main_backend: &str, direct_ok: bool, claude_ok: bool) -> String {
+    if main_backend == "direct_api" && direct_ok {
+        return "direct_api".into();
+    }
+    if main_backend == "claude_code" && claude_ok {
+        return "claude_code".into();
+    }
+    if direct_ok {
+        "direct_api".into()
+    } else if claude_ok {
+        "claude_code".into()
+    } else {
+        String::new()
+    }
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn is_protected_dir(path: &Path) -> bool {
+    let mut normals = path.components().filter_map(|c| match c {
+        Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+        _ => None,
+    });
+    let has_prefix = path
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_)));
+    let Some(first) = normals.next() else {
+        return path.components().any(|c| matches!(c, Component::RootDir));
+    };
+    if has_prefix {
+        matches!(
+            first.as_str(),
+            "windows" | "program files" | "program files (x86)" | "programdata"
+        )
+    } else {
+        matches!(first.as_str(), "bin" | "sbin" | "usr" | "etc" | "system" | "applications")
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    normalize_path_key(a) == normalize_path_key(b)
+}
+
+/// 避免把安装目录 / 系统目录当默认工作区；Git 项目优先收敛到仓库根目录。
+pub fn pick_safe_workspace(
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+    fallback_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(c) = cwd.filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(repo_root) = workspace::git_repo_root(c) {
+            return repo_root;
+        }
+        let unsafe_dir = is_protected_dir(c)
+            || exe_dir.is_some_and(|exe| same_dir(c, exe))
+            || !c.exists();
+        if unsafe_dir {
+            if let Some(fb) = fallback_dir {
+                return fb.to_path_buf();
+            }
+        }
+        return c.to_path_buf();
+    }
+    fallback_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn resolve_default_workspace(app: &tauri::AppHandle) -> PathBuf {
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let fallback = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("orchestration-workspace"));
+    let chosen = pick_safe_workspace(cwd.as_deref(), exe_dir.as_deref(), fallback.as_deref());
+    if fallback.as_deref() == Some(chosen.as_path()) {
+        let _ = std::fs::create_dir_all(&chosen);
+    }
+    chosen
 }
 
 impl Service {
@@ -66,6 +165,7 @@ impl Service {
         app: &tauri::AppHandle,
         state: &crate::AppState,
         options: &StartOptions,
+        safety: options::SafetyOptions,
     ) -> scheduler::Routing {
         let backend_type = state.backend_type.lock().await.clone();
         let has_direct = state.direct_api_config.lock().await.is_some();
@@ -85,13 +185,17 @@ impl Service {
                     backend_type
                 }
             });
-        let review = if has_direct { "direct_api" } else { "claude_code" };
+        let claude_ok = candidates
+            .iter()
+            .any(|c| c.backend == "claude_code" && c.available);
+        let review = safety.channel(&worker, has_direct, claude_ok);
         scheduler::Routing {
             backend: worker,
-            review_backend: review.into(),
+            review_backend: review,
+            default_direct_available: has_direct,
             model: options.model.clone().filter(|m| !m.trim().is_empty()),
             effort: options.effort.clone().filter(|e| !e.trim().is_empty()),
-            workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            workspace: resolve_default_workspace(app),
             permission: options.permission.clone(),
             candidates,
             mentioned_agent_ids,
@@ -117,12 +221,31 @@ impl Service {
         idempotency_key: &str,
         options: StartOptions,
     ) -> Result<(String, String), String> {
+        self.start_checked(app, session_id, request, idempotency_key, options, None).await
+    }
+
+    async fn start_checked(
+        self: &Arc<Self>,
+        app: &tauri::AppHandle,
+        session_id: &str,
+        request: &str,
+        idempotency_key: &str,
+        options: StartOptions,
+        restart: Option<(&str, u64)>,
+    ) -> Result<(String, String), String> {
+        let state = app.state::<crate::AppState>();
+        let safety = options::load(&state).await?;
         let (task_id, run_id, created) = self
             .store
-            .create_run(session_id, request, idempotency_key)
+            .create_run_checked(session_id, request, idempotency_key, restart)
             .map_err(|e| e.to_string())?;
         if !created {
             return Ok((task_id, run_id));
+        }
+        if let Some((old_run_id, _)) = restart {
+            if let Ok(Some(event)) = self.store.latest_event(old_run_id) {
+                let _ = app.emit("orchestration-event", &event);
+            }
         }
         let cancel = CancellationToken::new();
         if let Ok(mut handles) = self.handles.lock() {
@@ -132,8 +255,7 @@ impl Service {
             "orchestration-run-started",
             serde_json::json!({"session_id": session_id, "task_id": task_id, "run_id": run_id}),
         );
-        let state = app.state::<crate::AppState>();
-        let routing = Self::routing(app, &state, &options).await;
+        let routing = Self::routing(app, &state, &options, safety).await;
         let service = self.clone();
         let app2 = app.clone();
         let session2 = session_id.to_string();
@@ -149,7 +271,7 @@ impl Service {
                 registry: &service.registry,
                 artifacts: &service.artifacts,
                 routing,
-                policy_config: policy::PolicyConfig::default(),
+                policy_config: safety.policy(),
                 cancel,
                 sink: Some(Box::new(move |event| {
                     let _ = sink_app.emit("orchestration-event", &event);
@@ -165,6 +287,7 @@ impl Service {
             match outcome {
                 Ok(Ok(snapshot)) => service.finalize(&app2, &snapshot).await,
                 Ok(Err(message)) => {
+                    let message = diagnostics::safe_message(&message);
                     let snapshot = service.ensure_terminal_after_error(&run2, &message);
                     if let Some(snapshot) = snapshot {
                         service.finalize(&app2, &snapshot).await;
@@ -208,29 +331,30 @@ impl Service {
 
     /// 最终聊天结果只写入一次；各执行者草稿留在任务详情。
     async fn finalize(&self, app: &tauri::AppHandle, snapshot: &persistence::RunSnapshot) {
+        // 用户可能在后台协程回读快照前已完成确认。由确认命令交付校验过的正文。
+        if snapshot.text_confirmed {
+            return;
+        }
+        self.finalize_with_text(app, snapshot, None).await;
+    }
+
+    async fn finalize_with_text(
+        &self,
+        app: &tauri::AppHandle,
+        snapshot: &persistence::RunSnapshot,
+        confirmed_text: Option<String>,
+    ) {
         let mut text = snapshot.status_message.clone();
         let mut chat_reply: Option<String> = None;
         if snapshot.state == RunState::Succeeded {
-            if let Some(set_id) = snapshot.final_artifact_set_id.as_ref() {
-                if let Some(manifest) = snapshot
-                    .artifacts
-                    .iter()
-                    .rev()
-                    .find(|a| a["artifact_set_id"].as_str() == Some(set_id.as_str()))
-                {
-                    if let Ok(manifest) = serde_json::from_value::<contracts::ArtifactManifest>(manifest.clone()) {
-                        if let Ok(items) = self.artifacts.read_snapshot(&manifest) {
-                            if let Some((_, content)) = items
-                                .iter()
-                                .find(|(id, _)| id == "reply" || id == "integrated")
-                                .or_else(|| items.first())
-                            {
-                                text = executor::strip_worker_envelope(content);
-                            }
-                        }
-                    }
-                }
-            }
+            let delivery = confirmed_text.or_else(|| {
+                let set = snapshot.final_artifact_set_id.as_deref()?;
+                let value = snapshot.artifacts.iter().rev()
+                    .find(|a| a["artifact_set_id"].as_str() == Some(set))?;
+                let manifest = serde_json::from_value::<contracts::ArtifactManifest>(value.clone()).ok()?;
+                artifacts::delivery_text(&self.artifacts.read_snapshot(&manifest).ok()?)
+            });
+            text = delivery.unwrap_or_else(|| "无法读取已验收的正文，请在任务详情核对交付物。".into());
             chat_reply = Some(text.clone());
         } else if matches!(
             snapshot.state,
@@ -287,6 +411,8 @@ impl Service {
                     } else {
                         trace_lines.push(format!("任务评估：{diff} / {risk} → 派给「{assignee}」执行（{reason}）"));
                     }
+                } else if event.kind == "run.succeeded" && event.payload.get("confirmed_criteria").is_some() {
+                    trace_lines.push("用户已核对并确认文本".into());
                 } else if event.kind == "review.completed" {
                     let verdict = event.payload["verdict"].as_str().unwrap_or("-");
                     trace_lines.push(format!("独立审核结论：{verdict}"));
@@ -297,6 +423,13 @@ impl Service {
             let state = app.state::<crate::AppState>();
             {
                 let db = state.db.lock().await;
+                // 等待聊天库期间用户可能已确认、取消或重跑，此时不再插入旧提示。
+                if snapshot.state.is_resumable()
+                    && self.store.run_state(&snapshot.run_id).ok().flatten()
+                        != Some((snapshot.state.clone(), snapshot.state_revision))
+                {
+                    return;
+                }
                 let _ = db.save_message_with_agent_in(
                     &snapshot.session_id,
                     "assistant",
@@ -346,29 +479,21 @@ impl Service {
         let Some((state, current_rev)) = current_state else {
             return Ok(false);
         };
-        if state.is_terminal() {
+        if state.is_terminal() || (state != RunState::Cancelling && current_rev != expected_revision) {
             return Ok(false);
         }
-        // 已无后台运行协程的残留任务（如重启前 queued / 曾卡在 cancelling），直接推进到终态取消。
-        if !has_live_handle {
-            let rev = if state == RunState::Cancelling {
-                current_rev
-            } else {
-                if current_rev != expected_revision {
-                    return Ok(false);
-                }
-                let ok = self
-                    .store
-                    .transition(run_id, expected_revision, RunState::Cancelling, "停止中", "run.cancelling", &serde_json::json!({}), "", "")
-                    .map_err(|e| e.to_string())?;
-                if !ok {
-                    return Ok(false);
-                }
-                expected_revision + 1
-            };
-            let _ = self
+        // 挂起事件可先于协程退出到达。此时即使句柄还在，也不会有下一轮执行来完成取消。
+        if !has_live_handle || state.is_resumable() {
+            let changed = self
                 .store
-                .transition(run_id, rev, RunState::Cancelled, "已取消", "run.cancelled", &serde_json::json!({}), "", "");
+                .transition(run_id, current_rev, RunState::Cancelled, "已取消", "run.cancelled", &serde_json::json!({}), "", "")
+                .map_err(|e| e.to_string())?;
+            if !changed {
+                return Ok(false);
+            }
+            if has_live_handle {
+                self.stop_invocations(run_id);
+            }
             if let Some(app) = app {
                 let session_id = self
                     .store
@@ -385,7 +510,7 @@ impl Service {
             return Ok(true);
         }
 
-        let ok = self
+        if state != RunState::Cancelling && !self
             .store
             .transition(
                 run_id,
@@ -397,11 +522,16 @@ impl Service {
                 "",
                 "",
             )
-            .map_err(|e| e.to_string())?;
-        if !ok {
+            .map_err(|e| e.to_string())?
+        {
             return Ok(false);
         }
         // 先持久化取消意图，再取消请求/工具并终止进程树。
+        self.stop_invocations(run_id);
+        Ok(true)
+    }
+
+    fn stop_invocations(&self, run_id: &str) {
         let pids = self.registry.cancel_run(run_id);
         for pid in pids {
             crate::kill_process_tree(pid);
@@ -411,22 +541,51 @@ impl Service {
                 token.cancel();
             }
         }
-        Ok(true)
+    }
+
+    pub fn cancel_session(&self, app: Option<&tauri::AppHandle>, session_id: &str) {
+        for _ in 0..3 {
+            let Ok(Some(run_id)) = self.store.active_run(session_id) else {
+                return;
+            };
+            let Ok(Some((state, rev))) = self.store.run_state(&run_id) else {
+                return;
+            };
+            if state.is_terminal() {
+                return;
+            }
+            if matches!(self.cancel(app, &run_id, rev), Ok(true)) {
+                return;
+            }
+        }
+    }
+
+    pub fn cancel_all(&self, app: Option<&tauri::AppHandle>) {
+        let Ok(runs) = self.store.active_runs_all() else {
+            return;
+        };
+        for (run_id, _, mut rev) in runs {
+            for _ in 0..3 {
+                if matches!(self.cancel(app, &run_id, rev), Ok(true)) {
+                    break;
+                }
+                match self.store.run_state(&run_id) {
+                    Ok(Some((state, next_rev))) if !state.is_terminal() => rev = next_rev,
+                    _ => break,
+                }
+            }
+        }
     }
 }
 
 // ===== Tauri 命令（第 11 节）=====
 
-async fn session_start_options(state: &crate::AppState, session_id: &str) -> StartOptions {
-    let db = state.db.lock().await;
-    let Ok(Some(session)) = db.get_chat_session(session_id) else {
-        return StartOptions::default();
-    };
+fn session_start_options(session: &crate::storage::ChatSession, request: &str) -> StartOptions {
     StartOptions {
-        model: Some(session.model).filter(|m| !m.trim().is_empty()),
-        effort: Some(session.reasoning_effort).filter(|e| !e.trim().is_empty()),
-        permission: session.permission,
-        mentioned_agents: Vec::new(),
+        model: Some(session.model.clone()).filter(|m| !m.trim().is_empty()),
+        effort: Some(session.reasoning_effort.clone()).filter(|e| !e.trim().is_empty()),
+        permission: session.permission.clone(),
+        mentioned_agents: crate::collaboration::mention_names(request),
     }
 }
 
@@ -439,12 +598,7 @@ pub async fn start_orchestrated_task(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<serde_json::Value, String> {
     let session = crate::resolve_chat_session(&state, session_id.as_deref()).await?;
-    let options = StartOptions {
-        model: Some(session.model.clone()).filter(|m| !m.trim().is_empty()),
-        effort: Some(session.reasoning_effort.clone()).filter(|e| !e.trim().is_empty()),
-        permission: session.permission.clone(),
-        mentioned_agents: crate::collaboration::mention_names(&request),
-    };
+    let options = session_start_options(&session, &request);
     let (task_id, run_id) = state
         .orchestration
         .start_with_options(&app, &session.id, &request, &idempotency_key, options)
@@ -503,7 +657,7 @@ pub async fn cancel_orchestrated_run(
     state.orchestration.cancel(Some(&app), &run_id, expected_revision)
 }
 
-/// MVP 恢复：可恢复状态建立关联新 run（新尝试 ID），不复用已结束 invocation。
+/// 仅重跑受阻或中断任务。旧任务关闭和新任务创建在同一事务内重新校验并提交。
 #[tauri::command]
 pub async fn resume_orchestrated_run(
     run_id: String,
@@ -511,38 +665,36 @@ pub async fn resume_orchestrated_run(
     app: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<serde_json::Value, String> {
-    let (run_state, revision) = state
-        .orchestration
-        .store
-        .run_state(&run_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "run 不存在".to_string())?;
-    if revision != expected_revision {
-        return Err("revision 过期，请刷新后重试".into());
-    }
-    if !run_state.is_resumable() {
-        return Err("该状态不可恢复；终态请新建任务".into());
-    }
     let snapshot = state
         .orchestration
         .store
         .snapshot(&run_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "run 不存在".to_string())?;
-    let _ = state
-        .orchestration
-        .store
-        .transition(&run_id, revision, RunState::Cancelled, "恢复：建立关联新 run", "run.cancelled", &serde_json::json!({"resumed_into": "new-run"}), "", "");
+    if snapshot.state_revision != expected_revision {
+        return Err("任务状态已变化，请刷新后核对当前任务".into());
+    }
+    if !matches!(snapshot.state, RunState::Blocked | RunState::Interrupted) {
+        return Err("仅受阻或中断的任务可重新执行".into());
+    }
+    let session = crate::resolve_chat_session(&state, Some(&snapshot.session_id)).await?;
+    let options = session_start_options(&session, &snapshot.original_request);
     let key = format!("resume-{run_id}");
-    let options = session_start_options(&state, &snapshot.session_id).await;
     let (task_id, new_run) = state
         .orchestration
-        .start_with_options(&app, &snapshot.session_id, &snapshot.original_request, &key, options)
+        .start_checked(
+            &app,
+            &session.id,
+            &snapshot.original_request,
+            &key,
+            options,
+            Some((&run_id, expected_revision)),
+        )
         .await?;
     Ok(serde_json::json!({"task_id": task_id, "run_id": new_run, "previous_run_id": run_id}))
 }
 
-/// 需求版本事务递增；停止旧版本运行，新版本重新验收（MVP 串行：整 run 停止）。
+/// 需求版本事务递增，停止整个旧版本运行，新版本重新验收。
 #[tauri::command]
 pub async fn amend_orchestrated_task(
     task_id: String,
@@ -589,6 +741,30 @@ pub async fn answer_orchestration_interaction(
     Err("当前版本请通过补充要求（amend）回应澄清；交互恢复在后续阶段开放".into())
 }
 
+/// 仅确认当前预览的文本，不重启调度、不授予文件权限。
+#[tauri::command]
+pub async fn confirm_orchestration_text(
+    run_id: String,
+    expected_revision: u64,
+    artifact_set_id: String,
+    artifact_revision: u32,
+    artifact_hash: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<(), String> {
+    let service = &state.orchestration;
+    let text = service.store.confirm_text(
+        &service.artifacts, &run_id, expected_revision, &artifact_set_id, artifact_revision, &artifact_hash,
+    ).map_err(|e| diagnostics::safe_message(&e))?;
+    if let Ok(Some(event)) = service.store.latest_event(&run_id) {
+        let _ = app.emit("orchestration-event", &event);
+    }
+    let snapshot = service.store.snapshot(&run_id).map_err(|e| e.to_string())?
+        .ok_or("任务已不存在")?;
+    service.finalize_with_text(&app, &snapshot, Some(text)).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn get_orchestration_artifact(
     artifact_set_id: String,
@@ -610,7 +786,8 @@ pub async fn get_orchestration_artifact(
         .artifacts
         .read_snapshot(&manifest)
         .map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({"manifest": manifest, "items": items.into_iter().map(|(id, content)| serde_json::json!({"id": id, "content": content})).collect::<Vec<_>>()}))
+    let delivery_text = artifacts::delivery_text(&items);
+    Ok(serde_json::json!({"manifest": manifest, "delivery_text": delivery_text, "items": items.into_iter().map(|(id, content)| serde_json::json!({"id": id, "content": content})).collect::<Vec<_>>()}))
 }
 
 #[tauri::command]
@@ -638,4 +815,73 @@ pub async fn set_orchestration_mode(
     drop(db);
     let _ = app.emit("orchestration-mode-changed", &mode);
     Ok(mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_review_backend_respects_main_and_availability() {
+        assert_eq!(select_review_backend("direct_api", true, true), "direct_api");
+        assert_eq!(select_review_backend("claude_code", true, true), "claude_code");
+        assert_eq!(select_review_backend("codex", true, true), "direct_api");
+        assert_eq!(select_review_backend("codex", false, true), "claude_code");
+        assert_eq!(select_review_backend("direct_api", false, true), "claude_code");
+        assert_eq!(select_review_backend("claude_code", true, false), "direct_api");
+        assert_eq!(select_review_backend("codex", false, false), "");
+    }
+
+    #[test]
+    fn pick_safe_workspace_avoids_system_and_exe_dirs_and_prefers_git_root() {
+        let fb = Path::new(r"D:\app-data\orchestration-workspace");
+        // 受保护目录（Program Files / Windows / ProgramData）强制落到 fallback
+        assert_eq!(
+            pick_safe_workspace(Some(Path::new(r"C:\Program Files\AI Pet")), None, Some(fb)),
+            fb
+        );
+        assert_eq!(
+            pick_safe_workspace(Some(Path::new(r"C:\Windows\System32")), None, Some(fb)),
+            fb
+        );
+        assert_eq!(
+            pick_safe_workspace(Some(Path::new(r"C:\ProgramData\Pet")), None, Some(fb)),
+            fb
+        );
+
+        // 非 Git 仓库且等于 exe_dir 时也避开安装目录
+        let base = std::env::temp_dir().join(format!("orch-safe-ws-{}", uuid::Uuid::new_v4().simple()));
+        let exe_dir = base.join("bin");
+        let work_dir = base.join("user-proj");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        assert_eq!(
+            pick_safe_workspace(Some(&exe_dir), Some(&exe_dir), Some(fb)),
+            fb
+        );
+        assert_eq!(
+            pick_safe_workspace(Some(&work_dir), Some(&exe_dir), Some(fb)),
+            work_dir
+        );
+
+        // Git 仓库子目录自动收敛到仓库根
+        let git_cmd = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&work_dir)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git_cmd(&["init", "-q"]).status.success());
+        let sub = work_dir.join("src-tauri");
+        std::fs::create_dir_all(&sub).unwrap();
+        let resolved = pick_safe_workspace(Some(&sub), Some(&exe_dir), Some(fb));
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&work_dir).unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

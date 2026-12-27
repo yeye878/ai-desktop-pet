@@ -86,13 +86,20 @@ const newSessionOptions: { slot: ChatSlot; label: string }[] = [
   { slot: "claude", label: "Claude Code" },
   { slot: "codex", label: "Codex" },
   { slot: "dsh", label: "DeepSeek Harness" },
+  { slot: "opencode", label: "OpenCode" },
 ];
 
 const session = computed<ChatSession | undefined>(() => sessions.find(props.sessionId));
 const state = computed(() => (props.sessionId ? runtime.peek(props.sessionId) : undefined));
 const messages = computed(() => state.value?.messages ?? []);
 const turn = computed(() => state.value?.turn);
-const loading = computed(() => !!turn.value?.loading);
+const adaptiveRunning = computed(() => session.value?.slot === "main" && orchestration.mode === "adaptive" && orchestration.isRunning(props.sessionId));
+const loading = computed(() => !!turn.value?.loading || adaptiveRunning.value);
+function stopRun() {
+  const run = adaptiveRunning.value && orchestration.activeRun(props.sessionId);
+  if (run) void orchestration.cancel(run.run_id);
+  else void runtime.abort(props.sessionId);
+}
 const pendingConfirm = computed(() => state.value?.pendingConfirm ?? null);
 const pendingQuestion = computed(() => state.value?.pendingQuestion ?? null);
 const collaboration = computed(() => state.value?.collaboration ?? null);
@@ -107,7 +114,7 @@ const hasSessionSettings = computed(() => canEditModel.value || canEditPermissio
 const modelSlot = computed<AgentModelSlot | null>(() => {
   if (!canEditModel.value) return null;
   if (props.backend === "claude_code") return "claude";
-  if (props.backend === "codex" || props.backend === "dsh") return props.backend;
+  if (props.backend === "codex" || props.backend === "dsh" || props.backend === "opencode") return props.backend;
   return null;
 });
 const settingsSummary = computed(() => {
@@ -355,6 +362,7 @@ function rendered(content: string) {
         <AppIcon v-else-if="session.agent_id === 'builtin-claude' || session.slot === 'claude'" name="claude" :size="16" />
         <AppIcon v-else-if="session.agent_id === 'builtin-codex' || session.slot === 'codex'" name="codex" :size="16" />
         <AppIcon v-else-if="session.agent_id === 'builtin-dsh' || session.slot === 'dsh'" name="dsh" :size="16" />
+        <AppIcon v-else-if="session.agent_id === 'builtin-opencode' || session.slot === 'opencode'" name="opencode" :size="16" />
         <AppIcon v-else :name="avatar" :size="16" />
       </span>
       <div class="session-pane-title">
@@ -377,7 +385,7 @@ function rendered(content: string) {
         <button v-if="sessionId" type="button" title="在单窗格中打开" :disabled="creating" @click="emit('openSingle', sessionId)">
           <ArrowUpRight :size="14" />
         </button>
-        <button v-if="loading" type="button" title="停止该会话当前回合" @click="runtime.abort(sessionId)">
+        <button v-if="loading" type="button" title="停止该会话当前回合" @click="stopRun">
           <Square :size="13" />
         </button>
         <button type="button" title="关闭窗格（不停止任务）" @click="emit('close', paneId)">
@@ -419,6 +427,7 @@ function rendered(content: string) {
             <AppIcon v-else-if="msg.agent.id === 'builtin-claude'" name="claude" :size="12" />
             <AppIcon v-else-if="msg.agent.id === 'builtin-codex'" name="codex" :size="12" />
             <AppIcon v-else-if="msg.agent.id === 'builtin-dsh'" name="dsh" :size="12" />
+            <AppIcon v-else-if="msg.agent.id === 'builtin-opencode'" name="opencode" :size="12" />
             <AppIcon v-else :name="msg.agent.avatar || '🤖'" :size="12" />
             <span>{{ msg.agent.name }}</span>
           </div>
@@ -440,7 +449,7 @@ function rendered(content: string) {
           <span>{{ copiedMessageId === msg.id ? '已复制' : '复制' }}</span>
         </button>
       </div>
-      <div v-if="loading" class="session-pane-msg assistant">
+      <div v-if="turn?.loading && !adaptiveRunning" class="session-pane-msg assistant">
         <AgentActivity
           :items="turn?.activity.items"
           :thinking="turn?.thinking"
@@ -448,7 +457,7 @@ function rendered(content: string) {
           :waiting="!!pendingConfirm || !!pendingQuestion"
           :awaiting-answer="!!pendingQuestion"
           compact
-          @stop="runtime.abort(sessionId)"
+          @stop="stopRun"
         />
         <div v-if="turn?.streamingAnswer" class="session-pane-bubble">
           <div class="md-body" v-html="rendered(turn.streamingAnswer)"></div>

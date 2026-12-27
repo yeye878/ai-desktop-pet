@@ -134,6 +134,12 @@ const iconKey = computed(() => {
       <circle cx="7.2" cy="7.5" r="1.1" fill="currentColor" stroke="none" opacity="0.5" />
     </template>
 
+    <template v-else-if="iconKey === 'opencode'">
+      <rect x="4" y="3" width="16" height="18" rx="1.5" />
+      <path d="M8 7h8v10H8z" fill="currentColor" stroke="none" opacity=".22" />
+      <path d="M8 14h8v3H8z" fill="currentColor" stroke="none" />
+    </template>
+
     <!-- Direct API Mark (Orbital Node) -->
     <template v-else-if="iconKey === 'api'">
       <circle cx="12" cy="12" r="3" />

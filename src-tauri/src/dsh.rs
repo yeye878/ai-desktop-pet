@@ -1132,6 +1132,7 @@ impl RunnerParser {
                         }
                     }),
                     "result" => self.merge_tool(&id, |tool| {
+                        tool.adapter_success = value["is_error"].as_bool().map(|failed| !failed);
                         tool.status = if failed { "failed".into() } else { "completed".into() };
                         if !content.is_empty() {
                             tool.output = Some(content.clone());
@@ -1934,6 +1935,9 @@ mod tests {
         assert_eq!(tools[1].command.as_deref(), Some("npm test"));
         assert_eq!(tools[1].summary, "npm test");
         assert!(tools[1].arguments.contains("\"command\""));
+        assert_eq!(tools[1].adapter_success, None);
+        assert_eq!(tools[2].adapter_success, Some(true));
+        assert_eq!(tools[4].adapter_success, Some(false));
         assert_eq!(tools[2].status, "completed");
         assert_eq!(tools[2].output.as_deref(), Some("ok"));
         assert_eq!(tools[4].status, "failed");

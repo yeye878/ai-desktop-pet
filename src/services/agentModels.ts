@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
-/** 三个内置 agent 窗口的 slot；与后端 get_agent_model_catalog 的参数一致。 */
-export type AgentModelSlot = "claude" | "codex" | "dsh";
+/** 四个内置 agent 窗口的 slot；与后端 get_agent_model_catalog 的参数一致。 */
+export type AgentModelSlot = "claude" | "codex" | "dsh" | "opencode";
 
 /** 后端给出的思考强度选项；id 由后端目录决定，前端不做白名单限制。 */
 export interface AgentEffortOption {
@@ -17,9 +17,9 @@ export interface AgentModelOption {
   id: string;
   name: string;
   description?: string;
-  /** 仅 dsh：provider 路由 id。 */
+  /** DSH / OpenCode：provider 路由 id。 */
   provider?: string;
-  /** 仅 dsh：provider 展示名。 */
+  /** DSH / OpenCode：provider 展示名。 */
   provider_label?: string;
   /** 后端默认思考强度 id；"" = 无/未知。 */
   default_effort: string;

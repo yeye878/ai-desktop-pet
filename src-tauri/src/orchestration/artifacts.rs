@@ -83,13 +83,18 @@ impl ArtifactStore {
     /// 审核快照重读：返回 (id, content)。文件缺失 ⇒ 审核环境受阻，不默认通过。
     pub fn read_snapshot(&self, manifest: &ArtifactManifest) -> Result<Vec<(String, String)>, String> {
         let mut out = Vec::new();
+        let mut hash_input = String::new();
         for item in &manifest.items {
             let content = std::fs::read_to_string(&item.uri)
                 .map_err(|e| format!("产物 {} 不可读：{e}", item.id))?;
             if sha256_hex(content.as_bytes()) != item.sha256 {
                 return Err(format!("产物 {} 哈希不匹配，快照被改动", item.id));
             }
+            hash_input.push_str(&item.sha256);
             out.push((item.id.clone(), content));
+        }
+        if sha256_hex(hash_input.as_bytes()) != manifest.content_hash {
+            return Err("产物清单与审核摘要不一致，请重新核验".into());
         }
         Ok(out)
     }
@@ -97,6 +102,14 @@ impl ArtifactStore {
     pub fn manifest_path_hint(&self, task_id: &str, run_id: &str) -> PathBuf {
         self.run_dir(task_id, run_id)
     }
+}
+
+/// 预览、确认和最终消息共用同一份正文，避免误把补丁或元数据当作答复。
+pub fn delivery_text(items: &[(String, String)]) -> Option<String> {
+    items.iter()
+        .find(|(id, _)| id == "reply" || id == "integrated")
+        .map(|(_, text)| super::executor::strip_worker_envelope(text))
+        .filter(|text| !text.trim().is_empty())
 }
 
 pub fn new_artifact_set_id() -> String {
@@ -128,6 +141,9 @@ mod tests {
             .unwrap();
         let snapshot = artifacts.read_snapshot(&manifest).unwrap();
         assert_eq!(snapshot[0].1, "你好");
+        let mut altered = manifest.clone();
+        altered.content_hash = "wrong".to_string();
+        assert!(artifacts.read_snapshot(&altered).is_err());
         // 篡改文件后哈希校验失败。
         std::fs::write(&manifest.items[0].uri, "篡改").unwrap();
         assert!(artifacts.read_snapshot(&manifest).is_err());

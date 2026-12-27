@@ -48,6 +48,15 @@ function plan(messages) {
     }
   }
 
+  if (wantsTool && !hasToolResult && argv.includes('--opencode')) {
+    return {
+      reasoning: '检查本地命令的退出码。', text: '',
+      toolCall: {
+        name: 'bash',
+        arguments: JSON.stringify({ command: 'echo pet-tool-check', description: 'Check the local mock marker' })
+      }
+    }
+  }
   if (wantsTool && !hasToolResult) {
     return {
       reasoning: '先执行命令确认结果。',

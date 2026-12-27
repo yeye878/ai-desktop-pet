@@ -7,6 +7,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import CustomPixelPetWorkshop from "./CustomPixelPetWorkshop.vue";
 import CodexConnection from "./CodexConnection.vue";
 import DshConnection from "./DshConnection.vue";
+import OpenCodeConnection from "./OpenCodeConnection.vue";
 import PetCanvas from "./PetCanvas.vue";
 import AppIcon from "./AppIcon.vue";
 import { usePetStore, THEMES, FONT_COLORS, resolveSkinId } from "../stores/pet";
@@ -1619,6 +1620,13 @@ onUnmounted(() => {
             >
               <AppIcon name="dsh" :size="14" /> DeepSeek Harness
             </button>
+            <button
+              class="backend-btn"
+              :class="{ active: backendType === 'opencode' }"
+              @click="selectBackend('opencode')"
+            >
+              <AppIcon name="opencode" :size="14" /> OpenCode
+            </button>
             <button 
               class="backend-btn" 
               :class="{ active: backendType === 'direct_api' }"
@@ -1643,6 +1651,8 @@ onUnmounted(() => {
           </template>
 
           <CodexConnection v-else-if="backendType === 'codex'" :model-saved="modelSaved" @reset="resetModel" />
+
+          <OpenCodeConnection v-else-if="backendType === 'opencode'" :model-saved="modelSaved" @reset="resetModel" />
 
           <!-- DeepSeek Harness 模式 -->
           <DshConnection v-else-if="backendType === 'dsh'" :model-saved="modelSaved" @reset="resetModel" />
@@ -2997,12 +3007,13 @@ onUnmounted(() => {
 /* 直连 API 设置样式 */
 .backend-selector {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 12px;
 }
 
 .backend-btn {
-  flex: 1;
+  flex: 1 1 112px;
   padding: 8px 12px;
   background: rgba(15, 23, 42, 0.04);
   border: 1px solid rgba(15, 23, 42, 0.08);

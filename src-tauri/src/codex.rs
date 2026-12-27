@@ -806,6 +806,119 @@ fn toml_value(value: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Exercise the installed CLI and our real JSONL parser without credentials or a model call.
+    #[tokio::test]
+    #[ignore = "requires local Codex CLI and Node, loopback Responses provider only"]
+    async fn mock_provider_resumes_only_the_requested_thread() {
+        let root = std::env::temp_dir().join(format!("pet-test-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut server = Command::new("node")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../scripts/codex-mock-provider.cjs"
+            ))
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        let port: u16 = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                r#"
+model_provider = "pet_mock"
+check_for_update_on_startup = false
+[model_providers.pet_mock]
+name = "Pet Mock"
+base_url = "http://127.0.0.1:{port}/v1"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+request_max_retries = 0
+stream_max_retries = 0
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut session = None;
+        for turn in 0..2 {
+            let mut command = cli_command(&find_cli().unwrap());
+            command.env_clear();
+            for key in [
+                "PATH",
+                "SystemRoot",
+                "ComSpec",
+                "PATHEXT",
+                "SHELL",
+                "TEMP",
+                "TMP",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+            let mut child = command
+                .env("CODEX_HOME", &home)
+                .env("HOME", &root)
+                .env("USERPROFILE", &root)
+                .args(exec_args_with_sandbox(
+                    session.as_deref(),
+                    Some("gpt-5-codex"),
+                    None,
+                    "read-only",
+                ))
+                .current_dir(&workspace)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let message = if turn == 0 {
+                "PET-FIRST 请回复测试标记"
+            } else {
+                "PET-SECOND 检查上轮"
+            };
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(message.as_bytes())
+                .await
+                .unwrap();
+            let mut text = String::new();
+            let state = tokio::time::timeout(
+                Duration::from_secs(60),
+                read_stream_with_activity(&mut child, |_| {}, |s| text.push_str(s), |_| {}),
+            )
+            .await
+            .expect("Codex timed out. Check permission to connect to the loopback provider.")
+            .unwrap();
+            assert!(!state.is_error, "{:?}", state.error_msg);
+            assert_eq!(text, state.full_text);
+            if turn == 0 {
+                assert_eq!(text.trim(), "首轮-CODEX");
+                session = Some(state.session_id.unwrap());
+            } else {
+                assert_eq!(state.session_id, session);
+                assert_eq!(text.trim(), "续接成功-CODEX");
+            }
+        }
+        let _ = server.kill().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "runs the installed Codex CLI sandbox diagnostic"]
     async fn local_cli_sandbox_without_desktop_identity() {

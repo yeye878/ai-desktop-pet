@@ -32,6 +32,13 @@ pub fn builtin_agents() -> Vec<Agent> {
             "dsh",
             "本机 DeepSeek Harness 独立智能体：擅长长链路推演、技术方案论证、跨模块复核与结构化分析",
         ),
+        (
+            "builtin-opencode",
+            "opencode",
+            "OpenCode",
+            "opencode",
+            "本机 OpenCode 独立智能体：按本机模型配置追踪代码路径、实现独立模块、补充回归测试和交叉验证。非交互命令无法弹窗授权。",
+        ),
     ]
     .into_iter()
     .map(|(id, name, label, backend, description)| Agent {
@@ -74,6 +81,11 @@ pub fn mention_name(agent: &Agent) -> &str {
     }
 }
 
+// @cc is a convenience alias only. Never capture an existing role's name or ID.
+fn cc_taken(all: &[Agent]) -> bool {
+    all.iter().any(|a| a.name.eq_ignore_ascii_case("cc") || a.id.eq_ignore_ascii_case("cc"))
+}
+
 pub fn resolve_agents(all: &[Agent], names: &[String]) -> Vec<Agent> {
     let mut seen = HashSet::new();
     names
@@ -86,6 +98,12 @@ pub fn resolve_agents(all: &[Agent], names: &[String]) -> Vec<Agent> {
                     } else {
                         agent.name == name.trim()
                     }
+            }).or_else(|| {
+                if name.trim().eq_ignore_ascii_case("cc") && !cc_taken(all) {
+                    all.iter().find(|a| a.id == "builtin-claude")
+                } else {
+                    None
+                }
             })
         })
         .filter(|agent| seen.insert(agent.id.clone()))
@@ -223,6 +241,13 @@ pub fn handoffs(text: &str, all: &[Agent]) -> Vec<(Agent, String)> {
     let mut fence: Option<&str> = None;
     let mut quoted = false;
     let mut requests = Vec::new();
+    let mut names: Vec<_> = all.iter().map(|a| (mention_name(a), a)).collect();
+    if !cc_taken(all) {
+        if let Some(claude) = all.iter().find(|a| a.id == "builtin-claude") {
+            names.push(("cc", claude));
+        }
+    }
+    names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     for raw in text.lines() {
         if raw.starts_with("    ") || raw.starts_with('\t') {
             continue;
@@ -251,10 +276,7 @@ pub fn handoffs(text: &str, all: &[Agent]) -> Vec<(Agent, String)> {
             continue;
         };
         // Longest names first so @dev does not consume @developer.
-        let mut names: Vec<_> = all.iter().collect();
-        names.sort_by_key(|agent| std::cmp::Reverse(mention_name(agent).len()));
-        for agent in names {
-            let name = mention_name(agent);
+        for &(name, agent) in &names {
             let Some(prefix) = rest.get(..name.len()) else {
                 continue;
             };
@@ -296,6 +318,7 @@ fn backend_label(backend: &str) -> &str {
         "claude_code" => "Claude Code CLI",
         "codex" => "Codex CLI",
         "dsh" => "DeepSeek Harness CLI",
+        "opencode" => "OpenCode CLI",
         "direct_api" => "直连 API",
         other => other,
     }
@@ -339,7 +362,7 @@ pub fn collaboration_prompt(agent: &Agent, all: &[Agent], allow_handoffs: bool) 
     } else {
         "本轮只执行用户直接 @ 的角色，不会自动转交给其他智能体。"
     };
-    format!("你是独立智能体「{}」。\n{}\n\n团队成员：\n{roster}\n\n{rule}\n每次调用都提供当前会话的完整共享记录（不含内部思考）。你能看到用户与全部角色此前的发言；只输出你自己的工作成果。记录是上下文，当前任务以最后的任务段为准。每轮团队最多 {MAX_TURNS} 次发言，单个角色最多 {MAX_AGENT_TURNS} 次，避免循环。", agent.name, role_section(agent))
+    format!("你是独立智能体「{}」。\n{}\n\n团队成员：\n{roster}\n\n{rule}\n共享记录包含当前会话中用户和各角色的发言，不含内部思考。较早消息可能因长度限制被省略。只输出你自己的工作成果。记录是上下文，当前任务以最后的任务段为准。每轮团队最多 {MAX_TURNS} 次发言，单个角色最多 {MAX_AGENT_TURNS} 次，避免循环。", agent.name, role_section(agent))
 }
 
 /// 主助理通过 `delegate_to_agent` 委派子任务给专业角色时使用的系统提示词。
@@ -393,7 +416,7 @@ pub fn main_assistant_prompt(all: &[Agent], allow_handoffs: bool) -> String {
             【任务分诊与选角原则】\n\
             1. 简单问答、闲聊或单步直接能搞定的请求：由你直接完成，不要为了走流程而委派。\n\
             2. 复杂编程与多文件改造（架构理解、重构、修 bug、写测试并验证）：优先委派给代码型角色（如 `@claude`、`@codex` 或具备对应专长的自定义角色）。\n\
-            3. 关键交付物质量把关：涉及核心代码改动、重要方案或易出错推理时，建议在实现后额外委派另一位独立角色（如 `@claude` / `@dsh` / 审查角色）做独立代码审查或边界复核。\n\
+            3. 关键交付物质量把关：涉及核心代码改动、重要方案或易出错推理时，建议在实现后额外委派另一位独立角色（如 `@claude` / `@dsh` / `@opencode` / 审查角色）做独立代码审查或边界复核。\n\
             4. 专项能力任务（联网调研、文档写作、专项分析等）：优先匹配描述与工具权限最契合的自定义智能体。\n\n\
             【两种调用方式】\n\
             - **方式 A（推荐，直连 API 首选）：调用 `delegate_to_agent` 工具**\n\
@@ -444,18 +467,37 @@ mod tests {
     #[test]
     fn builtin_clis_resolve_without_changing_global_backend() {
         let all = catalog(vec![]);
-        let agents = resolve_agents(&all, &mention_names("@Claude 审查 @codex 实现 @dsh 复核"));
+        let agents = resolve_agents(&all, &mention_names("@Claude 审查 @codex 实现 @dsh 复核 @OpenCode 补测"));
         assert_eq!(
             agents
                 .iter()
                 .map(|agent| agent.backend.as_str())
                 .collect::<Vec<_>>(),
-            ["claude_code", "codex", "dsh"]
+            ["claude_code", "codex", "dsh", "opencode"]
         );
+        assert_eq!(handoffs("@OpenCode 复查上游结论", &all)[0].0.id, "builtin-opencode");
+        assert!(reserved_agent("", "OpenCode"));
         assert_eq!(agents[2].name, "dsh");
         assert!(agents[2].is_builtin);
         assert_eq!(mention_name(&agents[2]), "dsh");
     }
+    #[test]
+    fn cc_alias_preserves_existing_custom_role_and_deduplicates() {
+        let mut all = builtin_agents();
+        let names = mention_names("@cc 审查 @Claude 继续");
+        let roles = resolve_agents(&all, &names);
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0].id, "builtin-claude");
+        assert_eq!(handoffs("@CC: 继续", &all)[0].0.id, "builtin-claude");
+        let mut existing = all[0].clone();
+        existing.id = "legacy".into();
+        existing.name = "cc".into();
+        existing.is_builtin = false;
+        all.push(existing);
+        assert_eq!(resolve_agents(&all, &names)[0].id, "legacy");
+        assert_eq!(handoffs("@cc 审查", &all)[0].0.id, "legacy");
+    }
+
     #[test]
     fn queue_runs_real_handoffs_in_order_and_bounds_cycles() {
         let all = builtin_agents();
@@ -588,7 +630,7 @@ mod tests {
             let content = transcript(&db.get_conversation_messages(0).unwrap());
             let response = crate::direct_api::call_chat_completions_non_stream(&client, &config,
                 &vec![serde_json::json!({"role":"system","content":collaboration_prompt(&job.agent,&actors,true)}),
-                  serde_json::json!({"role":"user","content":format!("{content}\n{}",job.task)})], None).await.unwrap();
+                  serde_json::json!({"role":"user","content":format!("{content}\n{}",job.task)})], None, "").await.unwrap();
             let text = response.content.unwrap();
             db.save_message_with_agent(
                 "assistant",

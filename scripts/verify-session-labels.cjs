@@ -67,21 +67,23 @@ test("导出 API 与契约一致", () => {
   ]) {
     assert.equal(typeof labels[name], "function", name + " 应导出为函数");
   }
-  assert.equal(SLOT_ORDER.length, 4);
+  assert.equal(SLOT_ORDER.length, 5);
 });
 
 test("槽位顺序与展示名固定", () => {
-  assert.deepEqual([...SLOT_ORDER], ["main", "claude", "codex", "dsh"]);
+  assert.deepEqual([...SLOT_ORDER], ["main", "claude", "codex", "dsh", "opencode"]);
   assert.deepEqual({ ...SLOT_LABELS }, {
     main: "主对话",
     claude: "Claude Code",
     codex: "Codex",
     dsh: "DeepSeek Harness",
+    opencode: "OpenCode",
   });
   assert.equal(slotLabel("main"), "主对话");
   assert.equal(slotLabel("claude"), "Claude Code");
   assert.equal(slotLabel("codex"), "Codex");
   assert.equal(slotLabel("dsh"), "DeepSeek Harness");
+  assert.equal(slotLabel("opencode"), "OpenCode");
 });
 
 test("displayTitle：空白标题回退为未命名会话", () => {

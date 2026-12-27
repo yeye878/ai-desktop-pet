@@ -225,7 +225,7 @@ impl NodeKind {
 
     /// 只读职责：执行端能力检查必须拒绝写工具（第 9.2 / 15 节）。
     pub fn read_only(self) -> bool {
-        matches!(self, Self::Assess | Self::Review | Self::ReviewAction)
+        matches!(self, Self::Assess | Self::Validate | Self::Review | Self::ReviewAction)
     }
 }
 
@@ -436,6 +436,12 @@ pub struct EvidenceRecord {
     pub summary: String,
     #[serde(default)]
     pub cwd: String,
+    /// 由工具层用原始命令与参数计算，独立于展示摘要，旧记录留空。
+    #[serde(default)]
+    pub command_key: String,
+    /// 常见的目录、状态查看与回显命令不能单独充当验收检查。
+    #[serde(default)]
+    pub inspection_only: bool,
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub artifact_refs: Vec<String>,
@@ -533,6 +539,10 @@ impl RunState {
     pub fn is_resumable(&self) -> bool {
         matches!(self, Self::Blocked | Self::WaitingInput | Self::Interrupted)
     }
+
+    pub fn is_in_flight(&self) -> bool {
+        !self.is_terminal() && !self.is_resumable()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -601,12 +611,19 @@ pub struct EffectivePolicy {
     pub force_review: bool,
     /// 高影响外部写：审核前置到执行之前（第 5/7 节）。
     pub pre_review_external_actions: bool,
+    #[serde(default)]
+    pub allow_workspace_apply: bool,
+    #[serde(default)]
+    pub allow_assessment_fallback: bool,
     pub max_concurrency: u32,
     pub max_rework: u32,
     pub max_transient_retries: u32,
     pub confidence_threshold: f32,
     pub rule_hits: Vec<String>,
     pub policy_version: u32,
+    /// 冻结本轮运行的构建标记（包版本 + 可选 ORCH_BUILD_ID），用于诊断与样本分组。
+    #[serde(default)]
+    pub build_tag: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -794,6 +811,10 @@ mod tests {
         for state in [RunState::Blocked, RunState::WaitingInput, RunState::Interrupted] {
             assert!(state.is_resumable());
             assert!(!state.is_terminal());
+            assert!(!state.is_in_flight());
+        }
+        for state in [RunState::Queued, RunState::Assessing, RunState::Executing, RunState::Reviewing] {
+            assert!(state.is_in_flight());
         }
         assert_eq!(RunState::parse("rework_required"), Some(RunState::ReworkRequired));
         assert_eq!(RunState::parse("nope"), None);
@@ -802,6 +823,7 @@ mod tests {
     #[test]
     fn read_only_roles_are_assess_and_review() {
         assert!(NodeKind::Assess.read_only());
+        assert!(NodeKind::Validate.read_only());
         assert!(NodeKind::Review.read_only());
         assert!(NodeKind::ReviewAction.read_only());
         assert!(!NodeKind::Work.read_only());

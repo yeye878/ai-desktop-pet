@@ -1,7 +1,7 @@
 import type { ChatSession, ChatSlot } from "../stores/sessions";
 
-/** 槽位展示顺序：主对话在最前，其次是三个内置 CLI 窗口。 */
-export const SLOT_ORDER: readonly ChatSlot[] = ["main", "claude", "codex", "dsh"];
+/** 槽位展示顺序：主对话在最前，其次是四个内置 CLI 窗口。 */
+export const SLOT_ORDER: readonly ChatSlot[] = ["main", "claude", "codex", "dsh", "opencode"];
 
 /** 槽位的中文展示名；未命名会话至少还能靠它区分窗口来源。 */
 export const SLOT_LABELS: Record<ChatSlot, string> = {
@@ -9,6 +9,7 @@ export const SLOT_LABELS: Record<ChatSlot, string> = {
   claude: "Claude Code",
   codex: "Codex",
   dsh: "DeepSeek Harness",
+  opencode: "OpenCode",
 };
 
 /** 槽位展示名。 */
