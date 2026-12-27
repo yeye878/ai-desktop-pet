@@ -14,6 +14,8 @@ import {
 } from "../services/petCharacters";
 import { parsePixelPetManifest, type PixelPetManifest } from "../services/customPixelPet";
 import { isPetCanvasPoint } from "../services/petHitTest";
+import { createCoalescedTask } from "../services/coalescedTask";
+import { clearNearWhiteEdges } from "../services/petVideoPixels";
 
 const emit = defineEmits<{
   click: [];
@@ -39,6 +41,8 @@ const CANVAS_H = 140;
 const displayScale = computed(() => Math.max(0.1, props.scale ?? 1));
 const isLive = computed(() => !props.preview || props.live);
 let frameCount = 0;
+let animationFrameId: number | null = null;
+let disposed = false;
 let mouseDownScreen = { x: 0, y: 0 };
 let winPosAtDown: { x: number; y: number } | null = null;
 let dragVersion = 0;
@@ -58,31 +62,44 @@ let tiltAngle = 0;       // body tilt toward mouse
 let unlistenDragDrop: UnlistenFn | null = null;
 
 type DaimaoMedia = { type: "image"; image: HTMLImageElement } | { type: "video" };
-const daimaoStillImages = DAIMAO_BATIAO_STILLS.map((src) => {
-  const image = new Image();
-  image.decoding = "async";
-  image.src = src;
-  return image;
-});
-const daimaoMedia: DaimaoMedia[] = [
-  ...daimaoStillImages.map((image) => ({ type: "image" as const, image })),
-  { type: "video" },
-];
+// Only the Daimao character needs these images. Classic/custom previews
+// should not start five unused image fetches each.
+let daimaoStillImages: HTMLImageElement[] = [];
+let daimaoMedia: DaimaoMedia[] = [];
+function ensureDaimaoMedia() {
+  if (daimaoMedia.length) return;
+  daimaoStillImages = DAIMAO_BATIAO_STILLS.map(src => {
+    const image = new Image();
+    image.decoding = "async";
+    image.src = src;
+    return image;
+  });
+  daimaoMedia = [...daimaoStillImages.map(image => ({ type: "image" as const, image })), { type: "video" }];
+}
 let daimaoMediaIndex = 0;
 let daimaoNextSwitchFrame = 0;
 let daimaoVideo: HTMLVideoElement | null = null;
 let daimaoVideoCanvas: HTMLCanvasElement | null = null;
+let daimaoPlayVersion = 0;
+let daimaoPlayPending = false;
+let daimaoPlayFailed = false;
 let customSpriteImage: HTMLImageElement | null = null;
 let customSpriteAssetId = "";
 let customSpriteReady = false;
 let customSpriteFailed = false;
 
-watch(() => pet.customPixelPetAsset?.id, () => {
+function resetCustomSprite() {
+  if (customSpriteImage) {
+    customSpriteImage.onload = null;
+    customSpriteImage.onerror = null;
+  }
   customSpriteImage = null;
   customSpriteAssetId = "";
   customSpriteReady = false;
   customSpriteFailed = false;
-});
+}
+
+watch(() => [pet.customPixelPetAsset?.id, pet.customPixelPetAsset?.sprite_path], resetCustomSprite);
 
 // ===== 粒子系统 =====
 interface Particle {
@@ -306,6 +323,7 @@ function checkStateParticles() {
 async function syncState() {
   try {
     const state = await invoke<Record<string, unknown>>(props.preview ? "get_pet_state" : "tick");
+    if (disposed) return;
     if (state.state && typeof state.state === "string") {
       pet.setState(state.state as any);
     }
@@ -316,16 +334,19 @@ async function syncState() {
   }
 }
 
+const statePolling = createCoalescedTask(syncState);
+
 async function loadSkin() {
   try {
     const skinId = await invoke<string>("get_skin");
-    pet.skin = resolveSkinId(skinId);
+    if (!disposed) pet.skin = resolveSkinId(skinId);
   } catch {}
 }
 
 async function loadFontColor() {
   try {
-    pet.fontColor = await invoke<string>("get_font_color");
+    const color = await invoke<string>("get_font_color");
+    if (!disposed) pet.fontColor = color;
   } catch {}
 }
 
@@ -333,9 +354,10 @@ async function loadCharacter() {
   if (props.character) return;
 
   try {
-    pet.character = resolvePetCharacterId(await invoke<string>("get_setting_value", {
+    const character = await invoke<string>("get_setting_value", {
       key: PET_CHARACTER_SETTING_KEY,
-    }));
+    });
+    if (!disposed) pet.character = resolvePetCharacterId(character);
   } catch {}
 }
 
@@ -351,7 +373,38 @@ function ensureDaimaoVideo() {
   return daimaoVideo;
 }
 
+function pauseDaimaoVideo(release = false) {
+  const video = daimaoVideo;
+  if (!video) return;
+  ++daimaoPlayVersion;
+  if (!video.paused || daimaoPlayPending) video.pause();
+  daimaoPlayPending = false;
+  daimaoPlayFailed = false;
+  if (release) {
+    video.removeAttribute("src");
+    video.load();
+    daimaoVideo = null;
+    daimaoVideoCanvas = null;
+  }
+}
+
+function playDaimaoVideo(video: HTMLVideoElement) {
+  if (document.hidden || disposed || !video.paused || daimaoPlayPending || daimaoPlayFailed) return;
+  const version = ++daimaoPlayVersion;
+  daimaoPlayPending = true;
+  void video.play().catch(() => {
+    if (version === daimaoPlayVersion) daimaoPlayFailed = true;
+  }).finally(() => {
+    if (version === daimaoPlayVersion) daimaoPlayPending = false;
+  });
+}
+
+function onMediaVisibilityChange() {
+  if (document.hidden) pauseDaimaoVideo();
+}
+
 function pickDaimaoMedia() {
+  ensureDaimaoMedia();
   if (daimaoMedia.length === 0) return null;
 
   if (frameCount >= daimaoNextSwitchFrame) {
@@ -374,11 +427,13 @@ function drawDaimaoVideo(
   width: number,
   height: number,
 ) {
-  if (!daimaoVideoCanvas) daimaoVideoCanvas = document.createElement("canvas");
+  if (!daimaoVideoCanvas) {
+    daimaoVideoCanvas = document.createElement("canvas");
+    daimaoVideoCanvas.width = 160;
+    daimaoVideoCanvas.height = 180;
+  }
   const canvas = daimaoVideoCanvas;
-  canvas.width = 160;
-  canvas.height = 180;
-  const videoCtx = canvas.getContext("2d");
+  const videoCtx = canvas.getContext("2d", { willReadFrequently: true });
   if (!videoCtx || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return false;
 
   videoCtx.clearRect(0, 0, canvas.width, canvas.height);
@@ -388,38 +443,7 @@ function drawDaimaoVideo(
   videoCtx.drawImage(video, (canvas.width - drawW) / 2, canvas.height - drawH - 4, drawW, drawH);
 
   const frame = videoCtx.getImageData(0, 0, canvas.width, canvas.height);
-  const data = frame.data;
-  const imgW = canvas.width;
-  const imgH = canvas.height;
-
-  for (let i = 0; i < data.length; i += 4) {
-    const pixelIndex = i / 4;
-    const px = pixelIndex % imgW;
-    const py = Math.floor(pixelIndex / imgW);
-
-    // 只处理边缘区域（上下左右各20像素）
-    const isEdge = px < 20 || px >= imgW - 20 || py < 20 || py >= imgH - 20;
-    if (!isEdge) continue;
-
-    const r = data[i];
-    const g = data[i + 1];
-    const b = data[i + 2];
-
-    // 计算与纯白色的欧氏距离
-    // 纯白色: RGB(255, 255, 255)
-    const distance = Math.sqrt(
-      Math.pow(255 - r, 2) +
-      Math.pow(255 - g, 2) +
-      Math.pow(255 - b, 2)
-    );
-
-    // 边缘区域的白色像素透明化
-    // 距离越小，颜色越接近白色
-    // 阈值设为15，只透明化非常接近白色的像素
-    if (distance < 15) {
-      data[i + 3] = 0;
-    }
-  }
+  clearNearWhiteEdges(frame.data, canvas.width, canvas.height);
   videoCtx.putImageData(frame, 0, 0);
   ctx.drawImage(canvas, x, y, width, height);
   return true;
@@ -596,17 +620,19 @@ function drawDaimaoPet(ctx: CanvasRenderingContext2D) {
 
   if (media?.type === "video") {
     const video = ensureDaimaoVideo();
-    if (video.paused) void video.play().catch(() => {});
+    playDaimaoVideo(video);
     if (drawDaimaoVideo(ctx, video, drawX, drawY, drawW, drawH)) {
       ctx.restore();
       drawCharacterStateOverlay(ctx, ctx.canvas.width / 2, drawY, pet.state, frameCount, pet.visualTheme);
       return;
     }
+  } else if (daimaoVideo) {
+    pauseDaimaoVideo();
   }
 
   const fallbackImage =
     media?.type === "image" ? media.image : daimaoStillImages[daimaoMediaIndex % daimaoStillImages.length];
-  if (fallbackImage?.complete) {
+  if (fallbackImage?.complete && fallbackImage.naturalWidth > 0) {
     ctx.drawImage(fallbackImage, drawX, drawY, drawW, drawH);
   }
   ctx.restore();
@@ -628,29 +654,28 @@ function resolveSpritePath(path: string) {
 function ensureCustomSprite() {
   const asset = pet.customPixelPetAsset;
   if (!asset?.sprite_path) {
-    customSpriteImage = null;
-    customSpriteAssetId = "";
-    customSpriteReady = false;
-    customSpriteFailed = false;
+    resetCustomSprite();
     return;
   }
 
   if (asset.id === customSpriteAssetId && customSpriteImage) return;
 
+  resetCustomSprite();
   customSpriteAssetId = asset.id;
-  customSpriteReady = false;
-  customSpriteFailed = false;
-  customSpriteImage = new Image();
-  customSpriteImage.decoding = "async";
-  customSpriteImage.onload = () => {
+  const image = new Image();
+  customSpriteImage = image;
+  image.decoding = "async";
+  image.onload = () => {
+    if (disposed || customSpriteImage !== image) return;
     customSpriteReady = true;
     customSpriteFailed = false;
   };
-  customSpriteImage.onerror = () => {
+  image.onerror = () => {
+    if (disposed || customSpriteImage !== image) return;
     customSpriteReady = false;
     customSpriteFailed = true;
   };
-  customSpriteImage.src = resolveSpritePath(asset.sprite_path);
+  image.src = resolveSpritePath(asset.sprite_path);
 }
 
 function customAnimationName() {
@@ -750,12 +775,14 @@ function drawCustomPixelPet(ctx: CanvasRenderingContext2D) {
 
 // ===== 绘制桌宠 (Bongo Cat 经典敲键盘萌猫) =====
 function draw(ctx: CanvasRenderingContext2D) {
-  if (activeCharacter() === "custom-pixel") {
+  const character = activeCharacter();
+  if (character !== "daimao-batiao" && daimaoVideo) pauseDaimaoVideo(true);
+  if (character === "custom-pixel") {
     drawCustomPixelPet(ctx);
     return;
   }
 
-  if (activeCharacter() === "daimao-batiao") {
+  if (character === "daimao-batiao") {
     drawDaimaoPet(ctx);
     return;
   }
@@ -1712,6 +1739,8 @@ function roundRect(
 }
 
 function animate() {
+  animationFrameId = null;
+  if (disposed) return;
   const canvas = canvasRef.value;
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
@@ -1719,7 +1748,7 @@ function animate() {
 
   frameCount++;
   draw(ctx);
-  requestAnimationFrame(animate);
+  animationFrameId = requestAnimationFrame(animate);
 }
 
 // 把指针位置换算回画布单位。getBoundingClientRect 在 CSS transform 缩放下返回的是视觉尺寸，
@@ -1914,6 +1943,7 @@ onMounted(async () => {
     canvas.width = CANVAS_W;
     canvas.height = CANVAS_H;
     animate();
+    document.addEventListener("visibilitychange", onMediaVisibilityChange);
     if (isLive.value) {
       // 预览实例不接管 window 级别的 mousemove/mouseup：那会和宿主页面抢事件。
       // 预览改用 canvas 自身的 @mousemove / @mouseup（见模板）。
@@ -1924,7 +1954,7 @@ onMounted(async () => {
       // 双击归位会调用 setPosition，把宿主窗口传到显示器中心，严禁在预览里绑定
       if (!props.preview) canvas.addEventListener("dblclick", resetPosition);
       canvas.addEventListener("mouseleave", onCanvasLeave);
-      tickTimer = setInterval(syncState, 1000);
+      tickTimer = setInterval(statePolling.request, 1000);
       loadSkin();
       loadFontColor();
       loadCharacter();
@@ -1933,7 +1963,8 @@ onMounted(async () => {
 
   if (props.preview) return;
 
-  unlistenDragDrop = await getCurrentWindow().onDragDropEvent((e) => {
+  const unlisten = await getCurrentWindow().onDragDropEvent((e) => {
+    if (disposed) return;
     if (e.payload.type === "enter") {
       // .lnk 文件由 ChatBubble 处理注册，不“吃”
       const hasLnk = e.payload.paths.some((p: string) => p.toLowerCase().endsWith(".lnk"));
@@ -1951,9 +1982,17 @@ onMounted(async () => {
       eatFiles(paths);
     }
   });
+  if (disposed) unlisten();
+  else unlistenDragDrop = unlisten;
 });
 
 onUnmounted(() => {
+  disposed = true;
+  if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
+  document.removeEventListener("visibilitychange", onMediaVisibilityChange);
+  pauseDaimaoVideo(true);
+  resetCustomSprite();
+  void statePolling.stop();
   ++dragVersion;
   dragFromCanvas = false;
   winPosAtDown = null;
