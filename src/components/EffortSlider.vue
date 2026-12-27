@@ -20,14 +20,24 @@ const stops = computed(() => [
 const selectedIndex = computed(() => Math.max(0,
   stops.value.findIndex((stop) => stop.id === (props.modelValue || "")),
 ));
+// 自动、关闭，以及只支持低中档的模型，不触发高强度特效。
+const energy = computed(() => {
+  const id = shownStop.value.id.trim().toLowerCase();
+  return ["high", "xhigh", "max", "ultra"].includes(id) ? id : undefined;
+});
+const isPeak = computed(() => !!energy.value && shownIndex.value === stops.value.length - 1);
 const unavailable = computed(() => props.disabled || stops.value.length < 2);
 const activePointerId = ref<number | null>(null);
 const isDragging = computed(() => activePointerId.value !== null);
+// 同一个元素从键盘切换到指针时可能仍匹配 :focus-visible。
+const keyboardFocus = ref(false);
 const dragRatio = ref<number | null>(null);
 const shownIndex = computed(() => dragRatio.value === null ? selectedIndex.value : indexFromRatio(dragRatio.value));
 const shownStop = computed(() => stops.value[shownIndex.value] ?? stops.value[0]);
 const targetRatio = computed(() => dragRatio.value ?? ratioAtIndex(selectedIndex.value));
-const trackInset = 24;
+// 滑钮静止时端点内留 4px，刻度、抓取和点击共用这条轴。
+const trackInset = 32;
+const endClearance = 4;
 const trackRef = ref<HTMLDivElement | null>(null);
 const thumbRef = ref<HTMLDivElement | null>(null);
 const trackWidth = ref(1);
@@ -62,6 +72,11 @@ const lag = computed(() => reducedMotion.value ? 0 : clamp((position.value - tra
 const strain = computed(() => lag.value / 34);
 const thumbStyle = computed(() => ({
   left: trackPosition(position.value),
+  width: (trackInset - endClearance) * 2 + "px",
+  "--island-pivot": position.value * 100 + "%",
+  // 抵消滑钮两端的留白，让透镜下的原点始终和轨道左端重合。
+  "--lens-offset": (position.value * 2 - 1) * endClearance + "px",
+  "--shine": 24 + position.value * 45 - strain.value * 11 + "%",
   transform: `translate(-50%, -50%) scale(${1 + Math.abs(strain.value) * 0.1}, ${1 - Math.abs(strain.value) * 0.06}) skewX(${-strain.value * 1.5}deg)`,
 }));
 const trailStyle = computed(() => ({
@@ -72,10 +87,9 @@ const trailStyle = computed(() => ({
 }));
 const tint = computed(() => {
   const palette = [
-    { at: 0, rgb: [128, 185, 197] },
-    { at: 0.36, rgb: [130, 159, 206] },
-    { at: 0.68, rgb: [163, 151, 201] },
-    { at: 1, rgb: [215, 158, 155] },
+    { at: 0, rgb: [88, 172, 255] },
+    { at: 0.63, rgb: [40, 130, 252] },
+    { at: 1, rgb: [66, 114, 251] },
   ];
   const right = palette.findIndex((color) => color.at >= position.value);
   const end = palette[Math.max(1, right)];
@@ -239,9 +253,12 @@ function onPointerDown(event: PointerEvent) {
   if (!track) return;
   event.preventDefault();
   const rect = track.getBoundingClientRect();
-  pointerOffset = event.target === thumbRef.value
+  // 键盘聚焦时胶囊已经展开，两侧超出静止滑钮的部分也可直接抓取。
+  const onThumb = thumbRef.value?.contains(event.target as Node | null);
+  pointerOffset = onThumb
     ? event.clientX - rect.left - trackInset - position.value * (rect.width - trackInset * 2)
     : 0;
+  keyboardFocus.value = false;
   activePointerId.value = event.pointerId;
   dragRatio.value = ratioFromClientX(event.clientX - pointerOffset);
   lastPointerTime = performance.now();
@@ -283,6 +300,7 @@ function onKeydown(event: KeyboardEvent) {
   else if (event.key === "Home") next = 0;
   else if (event.key === "End") next = stops.value.length - 1;
   if (next !== null) {
+    keyboardFocus.value = true;
     event.preventDefault();
     event.stopPropagation();
     selectStop(next);
@@ -318,12 +336,26 @@ onBeforeUnmount(() => {
 <template>
   <div
     class="effort-slider"
-    :class="{ disabled, dragging: isDragging }"
-    :style="{ '--effort-tint': tint, '--position': trackPosition(position), '--label-intervals': Math.max(1, stops.length - 1), '--track-inset': `${trackInset}px` }"
+    :class="{
+      disabled: unavailable,
+      dragging: isDragging,
+      'keyboard-focus': keyboardFocus,
+      luminous: !!energy,
+      peak: isPeak,
+    }"
+    :data-energy="energy"
+    :style="{ '--effort-tint': tint, '--position': trackPosition(position) }"
   >
     <div class="effort-slider-head">
       <span class="effort-slider-caption">思考强度</span>
-      <span class="effort-slider-value">{{ shownStop.label }}</span>
+      <span class="effort-meter" aria-hidden="true">
+        <i
+          v-for="(option, index) in options"
+          :key="option.id"
+          :class="{ lit: index < shownIndex && shownStop.id !== 'off' }"
+          :style="{ '--level': (index + 1) / options.length }"
+        />
+      </span>
     </div>
     <div class="effort-slider-scale">
       <div
@@ -338,11 +370,14 @@ onBeforeUnmount(() => {
         :aria-valuemax="stops.length - 1"
         :aria-valuenow="shownIndex"
         :aria-valuetext="shownStop.label"
+        :aria-description="shownStop.description || undefined"
         @pointerdown="onPointerDown"
         @pointermove="onPointerMove"
         @pointerup="onPointerUp"
         @pointercancel="onPointerCancel"
         @lostpointercapture="onPointerCancel"
+        @focus="keyboardFocus = !isDragging"
+        @blur="keyboardFocus = false"
         @keydown="onKeydown"
       >
         <div class="effort-slider-rail" aria-hidden="true">
@@ -358,22 +393,26 @@ onBeforeUnmount(() => {
           :style="{ left: trackPosition(ratioAtIndex(index)) }"
           aria-hidden="true"
         />
-        <div ref="thumbRef" class="effort-slider-thumb" :style="thumbStyle" aria-hidden="true" />
-      </div>
-      <div class="effort-slider-labels" role="group" aria-label="选择思考强度档位">
-        <button
-          v-for="(stop, index) in stops"
-          :key="stop.id"
-          type="button"
-          :class="{ active: index === shownIndex }"
-          :style="{ left: trackPosition(ratioAtIndex(index)) }"
-          :disabled="unavailable"
-          :aria-pressed="index === shownIndex"
-          :title="stop.description ? `${stop.label}：${stop.description}` : stop.label"
-          @click="selectStop(index)"
+        <span v-if="isPeak" class="effort-sparks" aria-hidden="true">
+          <i /><i /><i />
+        </span>
+        <div
+          ref="thumbRef"
+          class="effort-slider-thumb"
+          :style="thumbStyle"
+          :title="isDragging ? undefined : shownStop.description || undefined"
+          aria-hidden="true"
         >
-          {{ stop.label }}
-        </button>
+          <div class="effort-island">
+            <div class="effort-lens">
+              <div class="effort-lens-image">
+                <div class="effort-slider-fill" />
+              </div>
+            </div>
+            <span class="effort-glint" />
+            <span class="effort-island-value">{{ shownStop.label }}</span>
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -381,66 +420,68 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .effort-slider {
-  --effort-spectrum: linear-gradient(90deg, #80b9c5 0%, #829fce 36%, #a397c9 68%, #d79e9b 100%);
+  --effort-spectrum: linear-gradient(90deg, #58acff, #2882fc 63%, #4272fb);
+  --effort-accent: #3788fb;
   display: flex;
-  min-width: 0;
   flex-direction: column;
-  gap: 10px;
-  padding: 10px 10px 6px;
+  min-width: 0;
+  gap: 4px;
+  padding: 7px 0 2px;
   border-radius: 12px;
-  background: rgba(227, 233, 242, 0.22);
-  color: #303d52;
+  background: radial-gradient(ellipse 64% 60% at var(--position) 67%, rgb(var(--effort-tint) / 9%), transparent), #f8fafd99;
 }
-.effort-slider.disabled { opacity: 0.6; }
-.effort-slider-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-inline: 2px; }
-.effort-slider-caption { color: #354156; font-size: 12px; font-weight: 650; }
-.effort-slider-value {
-  max-width: 60%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: #536582;
+.effort-slider.disabled { opacity: .6; }
+.effort-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: 9px;
+  line-height: 18px;
+}
+.effort-slider-caption {
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 500;
+  letter-spacing: .025em;
+  -webkit-text-stroke: .18px;
+  color: #303b4f;
 }
-.effort-slider-scale { min-width: 0; }
+.effort-meter {
+  display: flex;
+  align-items: end;
+  gap: 2.5px;
+  max-width: 45%;
+}
+.effort-meter i {
+  width: 3px;
+  height: calc(3px + var(--level) * 10px);
+  border-radius: 2px;
+  background: #dce3ee;
+  transition: background-color 180ms ease;
+}
+.effort-meter i.lit {
+  background: color-mix(in srgb, #38b9ff, var(--effort-accent) calc(var(--level) * 100%));
+}
+.effort-slider-scale { min-width: 0; container-type: inline-size; }
 .effort-slider-track {
   position: relative;
-  height: 44px;
-  border-radius: 22px;
+  height: 46px;
   outline: none;
   touch-action: none;
   user-select: none;
   cursor: grab;
 }
-.effort-slider-track:focus-visible { outline: 2px solid #647f9f; outline-offset: 3px; }
+.keyboard-focus .effort-island { outline: 2px solid #306fce; outline-offset: 2px; }
 .effort-slider-track[aria-disabled="true"] { cursor: default; }
 .dragging .effort-slider-track { cursor: grabbing; }
 .effort-slider-rail {
   position: absolute;
-  inset: 2px 0;
-  overflow: hidden;
-  border-radius: 999px;
-  background: rgba(221, 229, 239, 0.65);
-  -webkit-backdrop-filter: blur(12px) saturate(1.35);
-  backdrop-filter: blur(12px) saturate(1.35);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.92), 0 -1px 1px rgba(55, 76, 104, 0.08);
+  inset: 50% 0 auto;
+  height: 6px;
+  transform: translateY(-50%);
+  /* 保持填充与滑块共用全长坐标，收进两端，避免滑块停靠时露出短尾。 */
+  clip-path: inset(0 9px round 8px);
+  background: #e4e8ef;
   pointer-events: none;
-}
-.effort-slider-rail::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: var(--effort-spectrum);
-  opacity: 0.18;
-}
-.effort-slider-rail::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.5), transparent 42%, rgba(255, 255, 255, 0.08) 65%, rgba(255, 255, 255, 0.38)), linear-gradient(115deg, transparent 16%, rgba(255, 255, 255, 0.15) 24%, transparent 33%, transparent 66%, rgba(255, 255, 255, 0.17) 75%, transparent 86%);
-  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.8), inset 0 2px 5px rgba(41, 64, 94, 0.16), inset 0 -1px 2px rgba(255, 255, 255, 0.8), inset 0 0 0 1px rgba(103, 125, 155, 0.12);
 }
 .effort-slider-fill {
   position: absolute;
@@ -451,14 +492,18 @@ onBeforeUnmount(() => {
 .effort-slider-dot {
   position: absolute;
   top: 50%;
-  width: 3px;
-  height: 3px;
+  width: 2px;
+  height: 2px;
   border-radius: 50%;
   transform: translate(-50%, -50%);
-  background: rgba(69, 87, 115, 0.28);
+  background: #a3b1c3;
   pointer-events: none;
+  opacity: .8;
+  transition: opacity 120ms ease;
 }
-.effort-slider-dot.passed { background: rgba(255, 255, 255, 0.7); }
+.effort-slider-dot.passed { background: #fffd; }
+.dragging .effort-slider-dot,
+.keyboard-focus .effort-slider-dot { opacity: 1; }
 .effort-slider-trail {
   position: absolute;
   top: 50%;
@@ -487,57 +532,211 @@ onBeforeUnmount(() => {
 .effort-slider-thumb {
   position: absolute;
   top: 50%;
-  box-sizing: border-box;
-  width: 40px;
-  height: 32px;
-  border: 1px solid #fff;
-  border-radius: 16px;
-  background: linear-gradient(170deg, #ffffff 15%, #f5f7fa 55%, #e8edf4);
-  box-shadow: 0 2px 4px rgba(44, 63, 91, 0.23), 0 0 1px rgba(44, 63, 91, 0.14), inset 0 -1px 2px rgba(105, 126, 153, 0.09);
-  pointer-events: auto;
+  height: 40px;
+  transform-origin: var(--island-pivot) center;
 }
-.effort-slider-thumb::after {
-  content: "";
+.effort-island {
+  /* 展开时两端分别向内延伸，拖动的抓取点不随玻璃外沿改变。 */
   position: absolute;
   top: 50%;
-  left: 50%;
-  width: 1.5px;
-  height: 9px;
-  border-radius: 1px;
-  background: #a0aec1;
-  box-shadow: -4px 0 0 #a0aec1, 4px 0 0 #a0aec1;
-  transform: translate(-50%, -50%);
-  opacity: 0.65;
+  left: var(--island-pivot);
+  transform: translate(calc(-1 * var(--island-pivot)), -50%);
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 32px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgb(240 250 255 / 8%);
+  backdrop-filter: blur(1px) saturate(135%);
+  box-shadow:
+    0 0 0 .65px rgb(54 85 128 / 31%),
+    0 1.5px 2px rgb(28 52 86 / 24%),
+    0 5px 9px -3px rgb(54 78 125 / 18%),
+    0 5px 9px -5px rgb(var(--effort-tint) / 52%);
+  transition: width 330ms cubic-bezier(.24, 1.44, .45, 1), height 280ms cubic-bezier(.22, 1.42, .46, 1);
+}
+@media (hover: hover) {
+  .effort-slider:not(.disabled, .dragging, .keyboard-focus) .effort-slider-thumb:hover .effort-island {
+    width: calc(100% + 4px);
+    height: 36px;
+  }
+}
+.dragging .effort-island,
+.keyboard-focus .effort-island {
+  width: 80px;
+  height: 38px;
+}
+/* 透镜内沿用轨道的坐标系，在抓取点周围放大并逐渐融入弧面边缘。 */
+.effort-lens {
+  position: absolute;
+  inset: 0;
+  mask-image: radial-gradient(ellipse 67% 29%, #000 46%, #000e 66%, transparent 83%);
   pointer-events: none;
 }
-.effort-slider-labels { position: relative; height: 30px; margin-top: 2px; }
-.effort-slider-labels button {
+.effort-lens-image {
   position: absolute;
-  top: 0;
-  box-sizing: border-box;
-  width: calc((100% - var(--track-inset) * 2) / var(--label-intervals));
-  max-width: 44px;
+  top: 50%;
+  left: var(--island-pivot);
+  width: 100cqi;
+  height: 100%;
+  background: #d9e6f5;
+  transform-origin: var(--position) center;
+  transform: translate(calc(-1 * var(--island-pivot) + var(--lens-offset)), -50%) scaleX(1.28);
+  filter: saturate(1.12);
+}
+.effort-lens-image .effort-slider-fill {
+  clip-path: none;
+  mask-image: linear-gradient(90deg, #000 calc(var(--position) - 10px), transparent calc(var(--position) + 4px));
+}
+.effort-island::before,
+.effort-island::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 1;
+}
+.effort-island::before {
+  background:
+    radial-gradient(ellipse 42% 25% at 46% 13%, #fff8, transparent),
+    radial-gradient(ellipse 48% 9% at 58% 87%, #fff 4%, transparent 92%),
+    linear-gradient(120deg, transparent calc(var(--shine) - 23%), #ffffffa0 calc(var(--shine) - 10%), #ffffff29 calc(var(--shine) + 5%), transparent calc(var(--shine) + 8%)),
+    linear-gradient(to bottom, #6090b93d, #ffffff3b 18%, transparent 42%, #ffffff0a 61%, #6093e433 85%, #fff8);
+  box-shadow:
+    inset 0 0 0 1px #ffffffab,
+    inset 0 2px 2px rgb(22 74 153 / 32%),
+    inset 0 -2px 2px rgb(33 63 136 / 45%),
+    inset 3px 0 1px #ffffff99,
+    inset -3px 0 1px #ffffffad;
+}
+.effort-island::after {
+  padding: 1px;
+  background: conic-gradient(from -30deg, #fff, #fff9 50deg, #3868a263 85deg, #fff 133deg 171deg, #fff5 198deg, #475e964d 232deg, #fff 305deg);
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+.effort-glint {
+  position: absolute;
+  inset: 2.5px;
+  z-index: 2;
+  border-radius: inherit;
+  border: 2px solid white;
+  mask-image: linear-gradient(134deg, #000 10%, #000d 17%, transparent 30%, transparent 68%, #000 88%);
+  pointer-events: none;
+}
+.effort-island-value {
+  z-index: 2;
+  width: min(100%, 64px);
   min-width: 0;
+  padding-block: 6px;
+  text-align: center;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transform: translateX(-50%);
-  padding: 5px 1px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: #657186;
-  font: inherit;
-  font-size: 11px;
-  line-height: 16px;
-  text-align: center;
-  cursor: pointer;
+  color: #122f53;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: .04em;
+  -webkit-text-stroke: .25px;
+  text-shadow: 0 1px 2px white, 0 0 6px white, 0 0 8px white;
+  pointer-events: none;
 }
-.effort-slider-labels button:hover:not(:disabled) { color: #303d52; background: rgba(81, 104, 143, 0.06); }
-.effort-slider-labels button.active { color: #2d3b53; font-weight: 750; }
-.effort-slider-labels button:focus-visible { outline: 2px solid #647f9f; outline-offset: 1px; }
-.effort-slider-labels button:disabled { cursor: default; }
-
+.luminous {
+  --effort-accent: #7551fb;
+  --effort-spectrum: linear-gradient(90deg, #36caff, #357bfc 25%, var(--effort-accent) 62%, #a77aff);
+  background:
+    radial-gradient(ellipse 66px 43px at var(--position) 67%, color-mix(in srgb, var(--effort-accent) 22%, transparent), transparent),
+    linear-gradient(110deg, #eff9ffac, color-mix(in srgb, var(--effort-accent) 6%, white));
+}
+.effort-slider[data-energy="xhigh"] { --effort-accent: #a04bff; }
+.effort-slider[data-energy="max"] { --effort-accent: #bd48f2; }
+.effort-slider[data-energy="ultra"], .peak[data-energy="max"] {
+  --effort-accent: #bb4dea;
+  --effort-spectrum: linear-gradient(90deg, #38baff, #5158ff 33%, #8e43fc 58%, #f162bc 89%, #ffb572);
+}
+.luminous .effort-slider-track::before {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: calc(50% - 4px);
+  width: calc(var(--position) - 9px);
+  height: 8px;
+  background: var(--effort-spectrum);
+  filter: blur(5px);
+  opacity: .47;
+}
+.luminous .effort-slider-rail .effort-slider-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--position);
+  background: linear-gradient(105deg, transparent 22%, #77f9ff80 42%, #fffc 50%, #ccbeff99 57%, transparent 73%);
+  transform: translateX(-12%);
+}
+.luminous .effort-island {
+  background: color-mix(in srgb, var(--effort-accent) 6%, transparent);
+  box-shadow:
+    0 0 0 .8px color-mix(in srgb, var(--effort-accent) 50%, transparent),
+    0 2px 3px #35256838,
+    0 4px 14px -3px color-mix(in srgb, var(--effort-accent) 65%, transparent);
+}
+.luminous .effort-lens-image {
+  background: color-mix(in srgb, var(--effort-accent) 21%, white);
+}
+.luminous .effort-island-value { color: #271343; }
+.effort-sparks {
+  position: absolute;
+  inset: 0 auto 0 9px;
+  width: calc(var(--position) - 34px);
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--effort-accent) 52%, transparent));
+  pointer-events: none;
+}
+.effort-sparks i, .peak .effort-slider-thumb::after {
+  position: absolute;
+  width: 7px;
+  height: 9px;
+  background: var(--effort-accent);
+  clip-path: polygon(50% 0, 62% 32%, 70% 41%, 100% 50%, 70% 59%, 62% 68%, 50% 100%, 38% 68%, 30% 59%, 0 50%, 30% 41%, 38% 32%);
+}
+.effort-sparks i:first-child { top: 9%; left: 24%; background: #3eacfa; }
+.effort-sparks i:nth-child(2) { bottom: 10%; left: 48%; }
+.effort-sparks i:last-child { top: 7%; right: 16%; width: 11px; height: 11px; }
+.peak .effort-slider-thumb::after {
+  content: "";
+  top: 0;
+  right: 3px;
+  background: white;
+  width: 10px;
+  height: 13px;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .luminous:not(.disabled) .effort-slider-rail .effort-slider-fill::after {
+    animation: effort-sweep 2.8s ease-in-out infinite;
+  }
+  .peak:not(.disabled) .effort-sparks i,
+  .peak:not(.disabled) .effort-slider-thumb::after {
+    animation: effort-glimmer 2.4s ease-in-out infinite;
+  }
+  .peak:not(.disabled) .effort-sparks i:nth-child(2) { animation-delay: -.7s; }
+  .peak:not(.disabled) .effort-sparks i:last-child { animation-delay: -1.5s; }
+  @keyframes effort-sweep {
+    from { transform: translateX(-76%); }
+    85%, to { transform: translateX(78%); }
+  }
+  @keyframes effort-glimmer {
+    0%, 100% { opacity: .32; transform: translateY(1px) scale(.66) rotate(-12deg); }
+    48% { opacity: 1; transform: translateY(-1px) scale(1.06) rotate(8deg); }
+  }
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .effort-slider .effort-island { background: Canvas; border: 1px solid CanvasText; box-sizing: border-box; backdrop-filter: none; }
+  .effort-lens, .effort-glint, .effort-island::before, .effort-island::after { display: none; }
+  .effort-slider .effort-island-value { color: CanvasText; text-shadow: none; }
+}
 @media (prefers-reduced-motion: reduce) {
   .effort-slider *, .effort-slider *::before, .effort-slider *::after { animation: none !important; transition: none !important; }
   .effort-slider-trail, .effort-slider-particle { display: none; }

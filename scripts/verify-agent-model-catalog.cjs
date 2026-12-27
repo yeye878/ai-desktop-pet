@@ -340,7 +340,7 @@ function effortSliderHarness(t, initial = {}, reduce = false) {
   const mediaListeners = new Set();
   const captures = new Set();
   const changes = [];
-  const rect = { left: 20, width: 288 };
+  const rect = { left: 20, width: 0 };
   let time = 0;
   let nextFrame = 0;
   let requests = 0;
@@ -353,8 +353,8 @@ function effortSliderHarness(t, initial = {}, reduce = false) {
   const service = loadModule("src/services/agentModels.ts", { "@tauri-apps/api/core": { invoke: async () => null } });
   const source = componentText("src/components/EffortSlider.vue").match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
   const api = scope.run(() => evaluate(source + `
-    exports.api = { stops, selectedIndex, shownIndex, shownStop, unavailable, activePointerId,
-      isDragging, dragRatio, position, trailPosition, lag, thumbStyle, trailStyle, tint, trackRef, thumbRef,
+    exports.api = { stops, selectedIndex, shownIndex, shownStop, energy, isPeak, unavailable, activePointerId,
+      isDragging, keyboardFocus, dragRatio, position, trailPosition, lag, thumbStyle, trailStyle, tint, trackRef, thumbRef,
       particles, particleStyle, trackInset, trackPosition,
       ratioAtIndex, ratioFromClientX, indexFromRatio, onPointerDown, onPointerMove, onPointerUp,
       onPointerCancel, selectStop, onKeydown };
@@ -385,8 +385,10 @@ function effortSliderHarness(t, initial = {}, reduce = false) {
     hasPointerCapture: (id) => captures.has(id),
     releasePointerCapture: (id) => { captures.delete(id); api.onPointerCancel({ pointerId: id }); },
   };
+  // 保持 240px 的有效拖动距离，使小数档位能精确往返。
+  rect.width = 240 + api.trackInset * 2;
   api.trackRef.value = track;
-  api.thumbRef.value = {};
+  api.thumbRef.value = { contains(node) { return node === this || node?.parentElement === this; } };
   mounted.forEach((handler) => handler());
   const destroy = () => {
     if (destroyed) return;
@@ -461,7 +463,7 @@ test("EffortSlider 连续预览、按速度方向拖尾，松手仅提交一次�
 test("EffortSlider 抓住内嵌滑钮边缘不跳位，慢拖与快拖有不同形变", (t) => {
   const h = effortSliderHarness(t, { modelValue: "low" });
   const a = h.api;
-  a.onPointerDown(h.pointer(0.55, 1, { target: a.thumbRef.value }));
+  a.onPointerDown(h.pointer(0.55, 1, { target: { parentElement: a.thumbRef.value } }));
   assert.equal(a.position.value, 0.5, "保留抓取点与滑钮中心的偏移");
   h.step();
   a.onPointerMove(h.pointer(0.65));
@@ -525,12 +527,39 @@ test("EffortSlider 流体粒子沿拖动方向释放、限量衰减，停下后�
   assert.equal(h.frames.size, 0);
 });
 
+test("EffortSlider 玻璃胶囊朝轨道内侧展开，透镜始终与轨道对齐", (t) => {
+  const h = effortSliderHarness(t);
+  const a = h.api;
+  for (const width of [184, 212, 348]) {
+    h.rect.width = width;
+    a.onPointerDown(h.pointer(0));
+    for (const ratio of [0, 0.25, 0.5, 0.75, 1]) {
+      a.onPointerMove(h.pointer(ratio));
+      const style = a.thumbStyle.value;
+      const pivot = parseFloat(style["--island-pivot"]) / 100;
+      const rest = parseFloat(style.width);
+      assert.equal(pivot, ratio);
+      assert.equal(rest, 56);
+      const center = a.trackInset + ratio * (width - 2 * a.trackInset);
+      for (const size of [rest, 60, 80]) {
+        const left = center - rest / 2 + (rest - size) * pivot;
+        assert.ok(left >= 0 && left + size <= width, "展开和悬停都不能越过轨道边界");
+        const imageLeft = left + (size - width) * pivot + parseFloat(style["--lens-offset"]);
+        assert.ok(Math.abs(imageLeft) < 1e-8, "透镜放大前的刻度应与原刻度对齐");
+      }
+    }
+    a.onPointerCancel(h.pointer(1));
+    h.settle();
+  }
+  assert.deepEqual(h.changes, []);
+});
+
 test("EffortSlider 内嵌端点与点击坐标一致，不把滑钮中心放到轨道外沿", (t) => {
   const h = effortSliderHarness(t);
   const a = h.api;
-  assert.equal(a.trackPosition(0), "calc(0% + 24px)");
+  assert.equal(a.trackPosition(0), "calc(0% + 32px)");
   assert.equal(a.trackPosition(0.5), "calc(50% + 0px)");
-  assert.equal(a.trackPosition(1), "calc(100% + -24px)");
+  assert.equal(a.trackPosition(1), "calc(100% + -32px)");
   for (const width of [180, 240, 360, 520]) {
     h.rect.width = width;
     for (const ratio of [0, 0.25, 0.5, 0.75, 1]) {
@@ -585,11 +614,18 @@ test("EffortSlider 支持九档、点击及键盘边界；选项变更和 auto-o
   const ids = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
   const h = effortSliderHarness(t, { options: ids.map((id) => ({ id, name: id })) });
   const a = h.api;
-  assert.equal(a.stops.value.length, 9);
-  for (let index = 0; index < 9; index += 1) {
-    assert.equal(a.ratioAtIndex(index), index / 8);
-    a.selectStop(index);
+  const names = ["自动", "关闭", "极低", "低", "中", "高", "极高", "最高", "极限"];
+  assert.equal(a.stops.value.length, names.length);
+  for (const [index, label] of names.entries()) {
+    const ratio = index / 8;
+    assert.equal(a.ratioAtIndex(index), ratio);
+    const previous = a.selectedIndex.value;
+    a.onPointerDown(h.pointer(ratio));
+    assert.equal(a.shownStop.value.label, label, "按下轨道时立即预览目标档位");
+    assert.equal(a.selectedIndex.value, previous);
+    a.onPointerUp(h.pointer(ratio));
     assert.equal(a.selectedIndex.value, index);
+    assert.equal(a.shownStop.value.label, label, "松手后显示选定档名");
   }
   h.key("Home"); assert.equal(h.props.modelValue, "");
   const count = h.changes.length;
@@ -600,7 +636,9 @@ test("EffortSlider 支持九档、点击及键盘边界；选项变更和 auto-o
   h.key("ArrowDown"); assert.equal(h.props.modelValue, "off");
   h.key("End"); assert.equal(h.props.modelValue, "ultra");
   h.key("ArrowRight"); assert.equal(h.props.modelValue, "ultra");
+  assert.equal(a.keyboardFocus.value, true);
   a.onPointerDown(h.pointer(0.6));
+  assert.equal(a.keyboardFocus.value, false, "切换到指针后不保留键盘焦点圈");
   h.props.options.reverse();
   assert.equal(a.isDragging.value, false, "同长度重排也取消旧档位预览");
   assert.equal(a.selectedIndex.value, 1);
@@ -665,22 +703,59 @@ test("EffortSlider reduced-motion 保留连续位置但零装饰 RAF，偏好切
   assert.equal(a.isDragging.value, false);
 });
 
-test("EffortSlider 固定全长色谱裁切，刻度标签共用坐标，保留无障碍绑定", () => {
+test("EffortSlider 跟随预览切换流光，仅最高的高强度档位有星芒", (t) => {
+  const options = (...ids) => ids.map(id => ({ id, name: id }));
+  const h = effortSliderHarness(t, { options: options("low", "medium", "high") });
+  const a = h.api;
+  assert.equal(a.energy.value, undefined);
+  a.onPointerDown(h.pointer(1));
+  assert.equal(a.energy.value, "high");
+  assert.equal(a.isPeak.value, true);
+  a.onPointerMove(h.pointer(0.6));
+  assert.equal(a.energy.value, undefined);
+  assert.equal(a.isPeak.value, false);
+  a.onPointerCancel(h.pointer(0.6));
+  assert.deepEqual(h.changes, []);
+  h.props.options = options("high", "xhigh", "max", "ultra");
+  for (const id of ["high", "xhigh", "max", "ultra"]) {
+    h.key("ArrowRight");
+    assert.equal(a.energy.value, id);
+    assert.equal(a.isPeak.value, id === "ultra");
+  }
+  h.settle();
+  assert.equal(h.frames.size, 0, "静止流光不启动 JS 动画循环");
+  h.props.options = options("off", "low", "medium");
+  h.key("End");
+  assert.equal(a.energy.value, undefined);
+  assert.equal(a.isPeak.value, false, "顶档为中时不发光");
+});
+
+test("EffortSlider 仅在玻璃滑块内显示当前档名，保留轨道刻度和无障碍绑定", () => {
   const source = componentText("src/components/EffortSlider.vue");
   const fill = source.match(/\.effort-slider-fill\s*\{([^}]+)\}/)[1];
   assert.match(fill, /inset: 0/);
   assert.match(fill, /clip-path: inset\(0 calc\(100% - var\(--position\)\) 0 0\)/);
   assert.doesNotMatch(fill, /width:/);
-  assert.match(source, /#80b9c5 0%, #829fce 36%, #a397c9 68%, #d79e9b 100%/);
-  assert.equal((source.match(/left: trackPosition\(ratioAtIndex\(index\)\)/g) || []).length, 2);
-  assert.match(source, /width: calc\(\(100% - var\(--track-inset\) \* 2\) \/ var\(--label-intervals\)\)/);
-  assert.match(source, /width: 40px;\s*height: 32px/);
-  const rail = source.match(/\.effort-slider-rail\s*\{([^}]+)\}/)[1];
-  const thumb = source.match(/\.effort-slider-thumb\s*\{([^}]+)\}/)[1];
-  assert.match(rail, /inset: 2px 0/);
-  assert.match(rail, /overflow: hidden/);
-  assert.match(rail, /backdrop-filter:/);
-  assert.doesNotMatch(thumb, /backdrop-filter|rgba\(255, 255, 255/);
+  assert.match(source, /--effort-spectrum: linear-gradient\(90deg, #58acff, #2882fc 63%, #4272fb\)/);
+  assert.match(source, /left: trackPosition\(ratioAtIndex\(index\)\)/);
+  assert.match(source, /\.dragging \.effort-slider-dot/);
+  const template = source.match(/<template>([\s\S]*?)<\/template>/)[1];
+  assert.doesNotMatch(template, /effort-slider-(labels|value)|{{\s*stop\.label\s*}}/);
+  assert.equal((template.match(/{{\s*shownStop\.label\s*}}/g) || []).length, 1);
+  assert.doesNotMatch(source.match(/\.effort-island-value\s*\{([^}]+)\}/)[1], /opacity:\s*0|display:\s*none/);
+  assert.match(source, /class="effort-island"/);
+  assert.match(source, /class="effort-island-value"[^>]*>\s*{{ shownStop.label }}/);
+  assert.match(source, /\.dragging \.effort-island/);
+  assert.match(source, /left: var\(--island-pivot\)/);
+  assert.match(source, /translate\(calc\(-1 \* var\(--island-pivot\)\), -50%\)/);
+  const glass = source.match(/^\.effort-island\s*\{([^}]+)\}/m)[1];
+  assert.match(glass, /backdrop-filter:\s*blur\([^)]+\)\s*saturate\(/);
+  assert.match(glass, /overflow: hidden/);
+  assert.match(source, /\.effort-lens\s*\{[^}]+mask-image: radial-gradient/);
+  assert.match(source, /\.effort-lens-image\s*\{[^}]+width: 100cqi/);
+  assert.match(source, /transform-origin: var\(--position\) center/);
+  assert.match(source, /mask-composite: exclude/);
+  assert.match(source, /@media \(prefers-reduced-transparency: reduce\)/);
   assert.doesNotMatch(source, /effort-slider-desc|拖动后松手选定|hintId/);
   assert.match(source, /:aria-disabled="unavailable"/);
   assert.match(source, /:aria-valuenow="shownIndex"/);
@@ -688,7 +763,10 @@ test("EffortSlider 固定全长色谱裁切，刻度标签共用坐标，保留�
   assert.match(source, /@lostpointercapture="onPointerCancel"/);
   assert.match(source, /@pointercancel="onPointerCancel"/);
   assert.match(source, /@media \(prefers-reduced-motion: reduce\)/);
-  assert.doesNotMatch(source, /@keyframes|transition:\s*left|<svg|filter:\s*url\(/);
+  assert.match(source, /@media \(prefers-reduced-motion: no-preference\)\s*\{\s*\.luminous:not\(\.disabled\)/);
+  assert.match(source, /v-if="isPeak" class="effort-sparks" aria-hidden="true"/);
+  assert.match(source, /\.peak:not\(\.disabled\)[^{]+\{\s*animation: effort-glimmer/);
+  assert.doesNotMatch(source, /transition:\s*left|<svg|filter:\s*url\(/);
 });
 
 // ---------- Dashboard 接线 ----------
