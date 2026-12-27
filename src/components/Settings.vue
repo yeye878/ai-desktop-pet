@@ -629,15 +629,18 @@ const customPromptDraft = ref("");
 const customPromptSaved = ref(false);
 watch(
   () => skillsStore.customPrompt,
-  (val) => {
-    if (customPromptDraft.value !== val) customPromptDraft.value = val ?? "";
+  (val, previous) => {
+    // 后台刷新不覆盖用户正在输入但尚未保存的内容。
+    if (customPromptDraft.value === (previous ?? "")) customPromptDraft.value = val ?? "";
   },
   { immediate: true }
 );
 
 async function saveCustomPrompt() {
   try {
-    await skillsStore.saveCustomPrompt(customPromptDraft.value);
+    const submitted = customPromptDraft.value;
+    await skillsStore.saveCustomPrompt(submitted);
+    if (customPromptDraft.value === submitted) customPromptDraft.value = skillsStore.customPrompt;
     customPromptSaved.value = true;
     setTimeout(() => (customPromptSaved.value = false), 2000);
   } catch (e) {
