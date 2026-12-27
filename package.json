@@ -44,7 +44,8 @@
     "verify:voice": "node --test scripts/verify-voice.cjs",
     "verify:skills": "node --test scripts/verify-skills.cjs",
     "verify:drafts": "node --test scripts/verify-drafts.cjs",
-    "verify:weather": "node --test scripts/verify-weather.cjs"
+    "verify:weather": "node --test scripts/verify-weather.cjs",
+    "verify:setting-writer": "node --test scripts/verify-setting-writer.cjs"
   },
   "dependencies": {
     "@lucide/vue": "^1.53.0",

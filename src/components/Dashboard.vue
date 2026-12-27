@@ -96,6 +96,7 @@ import {
   type TtsSettings,
   type TtsVoice,
 } from "../services/tts";
+import { createSettingWriter } from "../services/settingWriter";
 import { ensurePlaybackSubscription, isSpeaking, speakingText } from "../services/ttsPlaybackState";
 import {
   DEFAULT_WEATHER_CONFIG,
@@ -602,6 +603,21 @@ const BG_KEY = "ai-desktop-pet.chat-bg";
 const CUSTOM_BG_KEY = "ai-desktop-pet.chat-bg-custom";
 const VOICE_SETTINGS_KEY = "voice_settings";
 const TTS_SETTINGS_KEY = "tts_settings";
+let voiceSettingsLoadRevision = 0;
+const voiceSettingsWriter = createSettingWriter(
+  value => invoke("set_setting_value", { key: VOICE_SETTINGS_KEY, value }),
+  async () => {
+    window.dispatchEvent(new CustomEvent("voice-settings-changed"));
+    await currentWindow.emit("voice-settings-changed");
+  },
+);
+const ttsSettingsWriter = createSettingWriter(
+  value => invoke("set_setting_value", { key: TTS_SETTINGS_KEY, value }),
+  async () => {
+    window.dispatchEvent(new CustomEvent("tts-settings-changed"));
+    await currentWindow.emit("tts-settings-changed");
+  },
+);
 const COMPUTER_USE_ENABLED_KEY = "computer_use_enabled";
 const chatBg = ref(localStorage.getItem(BG_KEY) || "none");
 const customBgImage = ref(localStorage.getItem(CUSTOM_BG_KEY) || "");
@@ -1498,19 +1514,30 @@ async function loadProfession() {
 }
 
 async function loadVoiceSettings() {
+  const loadRevision = ++voiceSettingsLoadRevision;
+  const voiceRevision = voiceSettingsWriter.revision;
+  const ttsRevision = ttsSettingsWriter.revision;
   try {
-    voiceSettings.value = parseVoiceSettings(await invoke<string>("get_setting_value", { key: VOICE_SETTINGS_KEY }));
-  } catch { voiceSettings.value = { ...DEFAULT_VOICE_SETTINGS }; }
+    const raw = await invoke<string>("get_setting_value", { key: VOICE_SETTINGS_KEY });
+    if (loadRevision === voiceSettingsLoadRevision && voiceRevision === voiceSettingsWriter.revision && !voiceSettingsWriter.pending) {
+      voiceSettings.value = parseVoiceSettings(raw);
+    }
+  } catch { /* 保留已加载的配置，暂时读取失败不重置用户设置。 */ }
 
-  availableVoices.value = await getAvailableVoices();
+  const voices = await getAvailableVoices();
+  if (loadRevision === voiceSettingsLoadRevision) availableVoices.value = voices;
 
   try {
     const raw = await invoke<string>("get_setting_value", { key: TTS_SETTINGS_KEY });
-    if (raw) ttsSettings.value = { ...DEFAULT_TTS_SETTINGS, ...JSON.parse(raw) };
-  } catch { ttsSettings.value = { ...DEFAULT_TTS_SETTINGS }; }
+    if (loadRevision === voiceSettingsLoadRevision && ttsRevision === ttsSettingsWriter.revision && !ttsSettingsWriter.pending) {
+      ttsSettings.value = raw ? { ...DEFAULT_TTS_SETTINGS, ...JSON.parse(raw) } : { ...DEFAULT_TTS_SETTINGS };
+    }
+  } catch { /* 保留已加载的配置。 */ }
 
-  try { edgeVoices.value = await listEdgeVoices(); } catch {}
-
+  try {
+    const catalog = await listEdgeVoices();
+    if (loadRevision === voiceSettingsLoadRevision) edgeVoices.value = catalog;
+  } catch {}
   // 人声目录可能只是离线兜底，不能自动覆盖用户保存的声音。
 }
 
@@ -2202,11 +2229,13 @@ function taskStatusLabel(task: ScheduledTask) {
 
 async function updateTtsSettings(patch: Partial<TtsSettings>) {
   ttsSettings.value = { ...ttsSettings.value, ...patch };
+  const saving = ttsSettingsWriter.save(JSON.stringify(ttsSettings.value));
+  const revision = ttsSettingsWriter.revision;
   try {
-    await invoke("set_setting_value", { key: TTS_SETTINGS_KEY, value: JSON.stringify(ttsSettings.value) });
-    window.dispatchEvent(new CustomEvent("tts-settings-changed"));
-    await currentWindow.emit("tts-settings-changed");
-  } catch {}
+    await saving;
+  } catch (error) {
+    if (revision === ttsSettingsWriter.revision) console.warn("播报设置保存失败", error);
+  }
 }
 
 async function previewVoice() {
@@ -2229,11 +2258,13 @@ async function speakDashboardReply(text: string) {
 
 async function updateVoiceSettings(patch: Partial<VoiceSettings>) {
   voiceSettings.value = { ...voiceSettings.value, ...patch };
+  const saving = voiceSettingsWriter.save(serializeVoiceSettings(voiceSettings.value));
+  const revision = voiceSettingsWriter.revision;
   try {
-    await invoke("set_setting_value", { key: VOICE_SETTINGS_KEY, value: serializeVoiceSettings(voiceSettings.value) });
-    window.dispatchEvent(new CustomEvent("voice-settings-changed"));
-    await currentWindow.emit("voice-settings-changed");
-  } catch (e) { alert("语音设置保存失败: " + e); }
+    await saving;
+  } catch (e) {
+    if (revision === voiceSettingsWriter.revision) alert("语音设置保存失败: " + e);
+  }
 }
 
 // === 陪伴动作 / 对话操作 ===
