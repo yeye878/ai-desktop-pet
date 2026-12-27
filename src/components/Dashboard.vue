@@ -517,6 +517,9 @@ let sysInfoTimer: ReturnType<typeof setInterval> | null = null;
 // === 天气信息 ===
 const weatherInfo = ref<WeatherInfo | null>(null);
 const weatherConfig = ref<WeatherConfig>({ ...DEFAULT_WEATHER_CONFIG });
+const savedWeatherConfig = ref<WeatherConfig>({ ...DEFAULT_WEATHER_CONFIG });
+let weatherEpoch = 0;
+let weatherRequest: Promise<void> | null = null;
 const weatherError = ref("");
 const isWeatherLoading = ref(false);
 const isSavingWeatherConfig = ref(false);
@@ -1311,44 +1314,61 @@ function delay(ms: number) {
 }
 
 async function loadWeatherConfig() {
+  const epoch = weatherEpoch;
+  const initial = JSON.stringify(weatherConfig.value);
   try {
     const loaded = await invoke<WeatherConfig>("get_weather_config");
-    weatherConfig.value = { ...DEFAULT_WEATHER_CONFIG, ...loaded };
+    if (epoch !== weatherEpoch) return;
+    savedWeatherConfig.value = { ...DEFAULT_WEATHER_CONFIG, ...loaded };
+    if (JSON.stringify(weatherConfig.value) === initial) weatherConfig.value = { ...savedWeatherConfig.value };
   } catch (e) {
     console.error("加载天气设置失败:", e);
-    weatherConfig.value = { ...DEFAULT_WEATHER_CONFIG };
   }
 }
 
-async function loadWeather(forceRefresh = false) {
-  if (!weatherConfig.value.enabled) {
+function loadWeather(forceRefresh = false): Promise<void> {
+  if (!savedWeatherConfig.value.enabled) {
     weatherInfo.value = null;
     weatherError.value = "";
-    return;
+    return Promise.resolve();
   }
-  if (isWeatherLoading.value) return;
+  if (isSavingWeatherConfig.value && !forceRefresh) return Promise.resolve();
+  if (weatherRequest) return weatherRequest;
 
+  const epoch = weatherEpoch;
   isWeatherLoading.value = true;
-  try {
-    const weather = await invoke<WeatherInfo | null>(forceRefresh ? "refresh_weather" : "get_weather");
-    weatherInfo.value = normalizeWeatherInfo(weather);
-    weatherError.value = "";
-  } catch (e) {
-    if (!forceRefresh) {
-      await delay(1200);
-      try {
-        const weather = await invoke<WeatherInfo | null>("get_weather");
-        weatherInfo.value = normalizeWeatherInfo(weather);
-        weatherError.value = "";
-        return;
-      } catch {}
+  const request = (async () => {
+    try {
+      const weather = await invoke<WeatherInfo | null>(forceRefresh ? "refresh_weather" : "get_weather");
+      if (epoch !== weatherEpoch) return;
+      weatherInfo.value = normalizeWeatherInfo(weather);
+      weatherError.value = "";
+    } catch (e) {
+      if (epoch !== weatherEpoch) return;
+      if (!forceRefresh) {
+        await delay(1200);
+        if (epoch !== weatherEpoch) return;
+        try {
+          const weather = await invoke<WeatherInfo | null>("get_weather");
+          if (epoch !== weatherEpoch) return;
+          weatherInfo.value = normalizeWeatherInfo(weather);
+          weatherError.value = "";
+          return;
+        } catch {}
+      }
+      if (epoch !== weatherEpoch) return;
+      weatherInfo.value = null;
+      weatherError.value = errorMessage(e);
+      console.error("获取天气失败:", e);
     }
-    weatherInfo.value = null;
-    weatherError.value = errorMessage(e);
-    console.error("获取天气失败:", e);
-  } finally {
-    isWeatherLoading.value = false;
-  }
+  })().finally(() => {
+    if (weatherRequest === request) {
+      weatherRequest = null;
+      isWeatherLoading.value = false;
+    }
+  });
+  weatherRequest = request;
+  return request;
 }
 
 async function refreshWeather() {
@@ -1367,21 +1387,27 @@ function handleWeatherUpdate(event: { payload: WeatherUpdateEvent }) {
 }
 
 async function saveWeatherConfig() {
+  if (isSavingWeatherConfig.value) return;
   isSavingWeatherConfig.value = true;
+  const submitted = { ...weatherConfig.value };
+  const oldRequest = weatherRequest;
+  ++weatherEpoch;
   weatherConfigResult.value = { success: false, message: "" };
   try {
     const saved = await invoke<WeatherConfig>("set_weather_config", {
-      enabled: weatherConfig.value.enabled,
-      location: weatherConfig.value.location,
-      apiUrl: weatherConfig.value.api_url,
+      enabled: submitted.enabled,
+      location: submitted.location,
+      apiUrl: submitted.api_url,
     });
-    weatherConfig.value = saved;
+    savedWeatherConfig.value = { ...saved };
+    if (JSON.stringify(weatherConfig.value) === JSON.stringify(submitted)) weatherConfig.value = { ...saved };
     weatherConfigResult.value = { success: true, message: "天气设置已保存。" };
+    weatherInfo.value = null;
+    weatherError.value = "";
     if (saved.enabled) {
+      // 等当前旧查询收尾再强制刷新，避免本窗口旧请求晚于新结果写回缓存。
+      if (oldRequest) await oldRequest;
       await loadWeather(true);
-    } else {
-      weatherInfo.value = null;
-      weatherError.value = "";
     }
   } catch (e) {
     weatherConfigResult.value = { success: false, message: "天气设置保存失败: " + errorMessage(e) };
@@ -1391,22 +1417,27 @@ async function saveWeatherConfig() {
 }
 
 async function testWeatherConfig() {
-  if (isTestingWeatherConfig.value) return;
+  if (isTestingWeatherConfig.value || isSavingWeatherConfig.value) return;
+  const epoch = weatherEpoch;
+  const submitted = { ...weatherConfig.value };
   isTestingWeatherConfig.value = true;
   weatherConfigResult.value = { success: false, message: "" };
   try {
     const weather = await invoke<WeatherInfo>("test_weather_config", {
-      location: weatherConfig.value.location,
-      apiUrl: weatherConfig.value.api_url,
+      location: submitted.location,
+      apiUrl: submitted.api_url,
     });
+    if (epoch !== weatherEpoch || JSON.stringify(weatherConfig.value) !== JSON.stringify(submitted)) return;
     const normalized = normalizeWeatherInfo(weather);
-    if (normalized) weatherInfo.value = normalized;
+    // 测试候选城市仅显示测试反馈，不替换首页已保存城市的天气。
     weatherConfigResult.value = {
       success: true,
       message: normalized ? `天气 API 正常：${formatWeatherDisplay(normalized)}` : "天气 API 正常。",
     };
   } catch (e) {
-    weatherConfigResult.value = { success: false, message: "天气 API 测试失败: " + errorMessage(e) };
+    if (epoch === weatherEpoch && JSON.stringify(weatherConfig.value) === JSON.stringify(submitted)) {
+      weatherConfigResult.value = { success: false, message: "天气 API 测试失败: " + errorMessage(e) };
+    }
   } finally {
     isTestingWeatherConfig.value = false;
   }
@@ -6349,7 +6380,7 @@ ttsPlayer.dispose();
                       <button
                         type="button"
                         class="dash-btn"
-                        :disabled="isTestingWeatherConfig || !weatherConfig.api_url.trim()"
+                        :disabled="isTestingWeatherConfig || isSavingWeatherConfig || !weatherConfig.api_url.trim()"
                         @click="testWeatherConfig"
                       >
                         {{ isTestingWeatherConfig ? '测试中…' : '测试接口' }}
@@ -6357,7 +6388,7 @@ ttsPlayer.dispose();
                       <button
                         type="button"
                         class="dash-btn secondary"
-                        :disabled="isWeatherLoading || !weatherConfig.enabled"
+                        :disabled="isWeatherLoading || isSavingWeatherConfig || !savedWeatherConfig.enabled"
                         @click="refreshWeather"
                       >
                         {{ isWeatherLoading ? '刷新中…' : '立即刷新' }}
