@@ -97,6 +97,18 @@ For a practical example and test matrix, see the [four-CLI collaboration guide i
 
 Run `npm run verify:multi-agent` and `npm run verify:chat-sessions` for routing and session tests, or `cargo test --manifest-path src-tauri/Cargo.toml --lib` for backend tests. With all four CLIs and the Rust dependencies installed, `npm run verify:cli-team` runs the real clients against local mock providers. It needs access to loopback sockets.
 
+## Frontend regression checks
+
+Run the complete offline frontend suite and production build from the repository root:
+
+```bash
+npm ci
+npm run verify:frontend
+npm run build
+```
+
+The combined verification command runs all configured Node unit suites and the custom pixel background checks. It does not launch Tauri, local CLI agents, or a browser, and it does not require API credentials. Use the individual browser and backend verification commands for those integration paths.
+
 ## Repository Hygiene
 
 Generated outputs such as `node_modules/`, `dist/`, `desktop-release/`, `src-tauri/target/`, bundled runtime resources, logs, temporary review files, and local lab artifacts are ignored.

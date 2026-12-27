@@ -71,14 +71,15 @@ function mergeTool(previous: AgentActivityTool, next: AgentActivityTool): AgentA
   const previousTerminal = terminalStatuses.has(previous.status);
   const ranks: Record<string, number> = { requested: 0, waiting: 1, approved: 2, running: 3 };
   const regressed = previous.status in ranks && next.status in ranks && ranks[next.status] < ranks[previous.status];
+  const stale = regressed || (previousTerminal && previous.status !== next.status);
   const nextStatus = previousTerminal || regressed ? previous.status : next.status;
   const result: AgentActivityTool = { ...previous, ...next, status: nextStatus };
   // 迟到的状态更新常常缺少终态已经上报过的字段（退出码、耗时、变更文件）。
-  // 空值一律不覆盖旧值；0 是合法取值（exit_code / duration_ms），必须保留。
+  // 空值一律不覆盖旧值；迟到的旧状态只补缺失字段，不得覆盖已有结果。
+  // 0 / false 是合法取值，必须保留。
+  const isEmpty = (value: unknown) => value === null || value === undefined || value === "" || (Array.isArray(value) && value.length === 0);
   for (const key of ["summary", "arguments", "command", "path", "output", "approved", "exit_code", "duration_ms", "changes"] as const) {
-    const value = next[key];
-    const empty = value === null || value === undefined || value === "" || (Array.isArray(value) && value.length === 0);
-    if (empty) Object.assign(result, { [key]: previous[key] });
+    if (isEmpty(next[key]) || (stale && !isEmpty(previous[key]))) Object.assign(result, { [key]: previous[key] });
   }
   return result;
 }

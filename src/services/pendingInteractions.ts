@@ -41,19 +41,26 @@ export function subscribePendingInteraction<T extends Request>(
   const listeners: UnlistenFn[] = [];
   let stopped = false;
   let revision = 0;
+  // Resolved event payloads carry only an id, not a session id. Track ids
+  // instead of invalidating the whole snapshot for an unrelated resolution.
+  const resolvedIds = new Set<string>();
+  const rememberResolved = (id: string) => {
+    resolvedIds.add(id);
+    if (resolvedIds.size > 512) resolvedIds.delete(resolvedIds.values().next().value!);
+  };
   const accepts = (payload: Request) => {
     const sessionId = filter.sessionId;
     if (!sessionId) return filter.fallbackToLegacy !== false;
     return payload.session_id === sessionId || (!payload.session_id && filter.fallbackToLegacy === true);
   };
-  const receive = (payload: T) => { if (!stopped && accepts(payload)) { ++revision; pending.value = payload; } };
+  const receive = (payload: T) => { if (!stopped && !resolvedIds.has(payload.id) && accepts(payload)) { ++revision; pending.value = payload; } };
   const event = kind === "tool" ? "ai-tool-confirm" : "ai-ask-user";
   void (async () => {
     for (const register of [
       () => listen<T>(event, ({ payload }) => receive(payload)),
       () => listen<{ id: string }>(`${event}-resolved`, ({ payload }) => {
         if (stopped) return;
-        ++revision;
+        rememberResolved(payload.id);
         if (pending.value?.id === payload.id) { pending.value = null; onResolved(payload.id); }
       }),
       ...(kind === "tool" ? [() => listen<T>("tool-confirm-payload", ({ payload }) => receive(payload))] : []),
@@ -64,12 +71,10 @@ export function subscribePendingInteraction<T extends Request>(
     }
     const before = revision;
     const snapshot = await invoke<PendingInteractions>("get_pending_interactions");
-    if (stopped || revision !== before) return;
+    if (stopped || (revision !== before && pending.value)) return;
     const all = kind === "tool" ? snapshot?.tool_confirms : snapshot?.questions;
-    const items = (Array.isArray(all) ? all : []).filter(accepts) as T[];
-    pending.value = (filter.sessionId
-      ? items.find((item) => item.id === pending.value?.id) || items[0] || null
-      : items.find((item) => item.id === pending.value?.id) || items?.[0] || null) as T | null;
+    const items = (Array.isArray(all) ? all : []).filter(item => accepts(item) && !resolvedIds.has(item.id)) as T[];
+    pending.value = items.find(item => item.id === pending.value?.id) || items[0] || null;
   })().catch((error) => console.error("加载待处理请求失败", error));
   return () => { stopped = true; listeners.splice(0).forEach((unlisten) => unlisten()); };
 }

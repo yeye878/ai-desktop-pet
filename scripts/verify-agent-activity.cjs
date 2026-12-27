@@ -188,3 +188,17 @@ test('presentation cache never uses a legacy unscoped entry for a known session'
   assert.ok(cache.restoreActivityPresentation(storage, message));
   assert.equal(cache.restoreActivityPresentation(storage, { ...message, session_id: 'A' }), undefined);
 });
+
+test('regressed tool events may fill missing fields but cannot overwrite final output and exit code', () => {
+  const run = activity.createAgentActivity();
+  run.upsertTool(tool('completed', { output: 'complete output', exit_code: 0, duration_ms: 25, approved: true, changes: [{ path: 'final.ts' }] }));
+  run.upsertTool(tool('running', { output: 'partial output', exit_code: 1, duration_ms: 1, approved: false, changes: [{ path: 'stale.ts' }], path: 'extra.ts' }));
+  const final = run.items[0].tool;
+  assert.equal(final.status, 'completed');
+  assert.equal(final.output, 'complete output');
+  assert.equal(final.exit_code, 0);
+  assert.equal(final.duration_ms, 25);
+  assert.equal(final.approved, true);
+  assert.deepEqual(plain(final.changes), [{ path: 'final.ts' }]);
+  assert.equal(final.path, 'extra.ts');
+});

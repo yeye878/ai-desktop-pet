@@ -84,3 +84,41 @@ test('unmount during subscription and during snapshot leaves no live listeners',
   await flush(); stop(); snapshot({ tool_confirms: [{ id: 'late' }] }); await flush();
   assert.equal(listeners.size, 0); assert.equal(pending.value, null);
 });
+
+test('an unrelated resolved event cannot hide a pending request from the initial snapshot', async () => {
+  const { api, snapshot, emit } = fixture();
+  const pending = ref(null);
+  const stop = api.subscribePendingInteraction('tool', pending, () => {}, { sessionId: 'A' });
+  await flush();
+  emit('ai-tool-confirm-resolved', { id: 'other' });
+  snapshot({ questions: [], tool_confirms: [{ id: 'mine', session_id: 'A' }, { id: 'other', session_id: 'B' }] });
+  await flush();
+  assert.equal(pending.value?.id, 'mine');
+  stop();
+});
+
+test('a resolved request is excluded from a stale snapshot without losing another outstanding request', async () => {
+  const { api, snapshot, emit } = fixture();
+  const pending = ref({ id: 'old', session_id: 'A' });
+  const stop = api.subscribePendingInteraction('tool', pending, () => {}, { sessionId: 'A' });
+  await flush();
+  emit('ai-tool-confirm-resolved', { id: 'old' });
+  snapshot({ questions: [], tool_confirms: [{ id: 'old', session_id: 'A' }, { id: 'next', session_id: 'A' }] });
+  await flush();
+  assert.equal(pending.value?.id, 'next');
+  stop();
+});
+
+test('a request resolved while loading cannot be revived by a late duplicate event', async () => {
+  const { api, snapshot, emit } = fixture();
+  const pending = ref(null);
+  const stop = api.subscribePendingInteraction('question', pending);
+  await flush();
+  emit('ai-ask-user', { id: 'old', question: 'old', options: [] });
+  emit('ai-ask-user-resolved', { id: 'old' });
+  emit('ai-ask-user', { id: 'old', question: 'old', options: [] });
+  snapshot({ questions: [], tool_confirms: [] });
+  await flush();
+  assert.equal(pending.value, null);
+  stop();
+});

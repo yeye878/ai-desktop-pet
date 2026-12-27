@@ -9,6 +9,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "verify:frontend": "node scripts/verify-frontend.cjs",
     "verify:custom-pixel-bg": "node scripts/verify-custom-pixel-background.cjs",
     "verify:multi-agent": "node --test scripts/verify-multi-agent.cjs",
     "verify:agent-model-catalog": "node --test scripts/verify-agent-model-catalog.cjs",
