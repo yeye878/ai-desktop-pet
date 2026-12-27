@@ -21,7 +21,7 @@ import { useDraftStore } from "../stores/drafts";
 import { attachmentDropTarget, buildMessageWithFiles, getFileIcon } from "../services/attachments";
 import UserQuestion from "./UserQuestion.vue";
 import { createInteractionSubmission, subscribePendingInteraction, type AskUserPayload } from "../services/pendingInteractions";
-import { isNearBottom, legacyActivity, toolStatusLabel, createAgentActivity, type AgentActivityItem } from "../services/agentActivity";
+import { isNearBottom, legacyActivity, toolStatusLabel, createAgentActivity, upsertToolSnapshot, settleToolSnapshot, type AgentActivityItem } from "../services/agentActivity";
 import { saveActivityPresentation } from "../services/agentActivityCache";
 import {
   effortLabel,
@@ -2559,7 +2559,7 @@ function subscribeDashboardCollaboration(): () => void {
     if (stopped || !isMainScopedPayload(reply.session_id)) return;
     if (!chat.receiveCollaborationReply(reply)) return;
     const last = chat.messages[chat.messages.length - 1];
-    if (last && toolEvents.value.length) last.toolEvents = JSON.parse(JSON.stringify(toolEvents.value));
+    if (last && toolEvents.value.length) last.toolEvents = JSON.parse(JSON.stringify(settleToolSnapshot(toolEvents.value, reply.failed ? "failed" : "completed")));
     thinkingContent.value = "";
     streamingAnswer.value = "";
     toolEvents.value = [];
@@ -3425,12 +3425,7 @@ async function resendDashMessage(msg: Message) {
 
 function upsertToolEvent(event: ToolEvent) {
   chat.activity.upsertTool(event);
-  const index = toolEvents.value.findIndex((item) => item.id === event.id);
-  if (index >= 0) {
-    toolEvents.value[index] = { ...toolEvents.value[index], ...event };
-  } else {
-    toolEvents.value.push(event);
-  }
+  upsertToolSnapshot(toolEvents.value, event);
 }
 
 async function handleDashboardToolConfirm(approved: boolean) {
@@ -3852,9 +3847,7 @@ onMounted(async () => {
       const turn = ensureMainTurn(route.sessionId);
       turn.loading = true;
       turn.activity.upsertTool(payload);
-      const index = turn.toolEvents.findIndex((item) => item.id === payload.id);
-      if (index >= 0) turn.toolEvents[index] = { ...turn.toolEvents[index], ...payload };
-      else turn.toolEvents.push(payload);
+      upsertToolSnapshot(turn.toolEvents, payload);
       return;
     }
     chat.isLoading = true;

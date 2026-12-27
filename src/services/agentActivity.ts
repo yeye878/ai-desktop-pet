@@ -67,21 +67,36 @@ function cleanThinking(text: string): string {
   return match ? text.slice(0, match.index) : text;
 }
 
-function mergeTool(previous: AgentActivityTool, next: AgentActivityTool): AgentActivityTool {
+function mergeTool<T extends AgentActivityTool>(previous: T, next: T): T {
   const previousTerminal = terminalStatuses.has(previous.status);
   const ranks: Record<string, number> = { requested: 0, waiting: 1, approved: 2, running: 3 };
   const regressed = previous.status in ranks && next.status in ranks && ranks[next.status] < ranks[previous.status];
   const stale = regressed || (previousTerminal && previous.status !== next.status);
   const nextStatus = previousTerminal || regressed ? previous.status : next.status;
-  const result: AgentActivityTool = { ...previous, ...next, status: nextStatus };
+  const result: T = { ...previous, ...next, status: nextStatus };
   // 迟到的状态更新常常缺少终态已经上报过的字段（退出码、耗时、变更文件）。
   // 空值一律不覆盖旧值；迟到的旧状态只补缺失字段，不得覆盖已有结果。
   // 0 / false 是合法取值，必须保留。
   const isEmpty = (value: unknown) => value === null || value === undefined || value === "" || (Array.isArray(value) && value.length === 0);
-  for (const key of ["summary", "arguments", "command", "path", "output", "approved", "exit_code", "duration_ms", "changes"] as const) {
+  for (const key of ["tool_name", "summary", "arguments", "command", "path", "output", "approved", "exit_code", "duration_ms", "changes"] as const) {
     if (isEmpty(next[key]) || (stale && !isEmpty(previous[key]))) Object.assign(result, { [key]: previous[key] });
   }
   return result;
+}
+
+/** 兼容工具快照与结构化轨迹采用相同的单调状态合并规则。 */
+export function upsertToolSnapshot<T extends AgentActivityTool>(events: T[], next: T) {
+  const index = events.findIndex((item) => item.id === next.id);
+  if (index >= 0) events[index] = mergeTool(events[index], next);
+  else events.push({ ...next });
+}
+
+function settledToolStatus(status: string, reason: "completed" | "failed" | "aborted"): string {
+  return reason !== "completed" && !terminalStatuses.has(status) ? "interrupted" : status;
+}
+
+export function settleToolSnapshot<T extends AgentActivityTool>(events: T[], reason: "completed" | "failed" | "aborted"): T[] {
+  return events.map(tool => ({ ...tool, status: settledToolStatus(tool.status, reason) }));
 }
 
 export function createAgentActivity(items: AgentActivityItem[] = []) {
@@ -105,7 +120,7 @@ export function createAgentActivity(items: AgentActivityItem[] = []) {
     finish(content: string, reason: "completed" | "failed" | "aborted" = "completed") {
       if (reason !== "completed") {
         for (const item of items) {
-          if (item.kind === "tool" && !terminalStatuses.has(item.tool.status)) item.tool.status = "interrupted";
+          if (item.kind === "tool") item.tool.status = settledToolStatus(item.tool.status, reason);
         }
       }
       const activity: AgentActivityItem[] = items.map((item) => item.kind === "tool" ? { kind: item.kind, tool: { ...item.tool } } : { ...item });

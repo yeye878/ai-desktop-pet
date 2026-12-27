@@ -1,6 +1,6 @@
 import { defineStore } from "pinia";
 import { reactive, ref } from "vue";
-import { createAgentActivity, type AgentActivityItem } from "../services/agentActivity";
+import { createAgentActivity, settleToolSnapshot, type AgentActivityItem } from "../services/agentActivity";
 import { clearActivityPresentations, restoreActivityPresentation, saveActivityPresentation } from "../services/agentActivityCache";
 import type { CollaborationReply, CollaborationState } from "../services/collaboration";
 
@@ -157,6 +157,7 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   function captureActivity(message: Message, reason: "completed" | "failed" | "aborted" = "completed") {
+    if (message.toolEvents?.length) message.toolEvents = settleToolSnapshot(message.toolEvents, reason);
     if (activity.items.length) {
       const presentation = activity.finish(message.content, reason);
       Object.assign(message, presentation);

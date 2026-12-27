@@ -292,3 +292,65 @@ test('监听注册失败时释放已注册的部分，后续可以重试',async(
   store.stop();
   assert.equal(handlers.size,0);
 });
+
+test('迟到工具更新不会让会话原始工具记录回退，最终回复的两种轨迹一致', async () => {
+  const { store, emit } = fixture();
+  await store.start();
+  user(emit, 'claude');
+  const base = { session_id: 'claude', id: 'one', tool_name: 'run_command', summary: '执行' };
+  emit('ai-tool-event', { ...base, status: 'completed', output: 'finished', exit_code: 0, approved: false });
+  emit('ai-tool-event', { ...base, status: 'running', output: 'partial', exit_code: 1, approved: true, path: 'file' });
+  const runtime = store.peek('claude');
+  const event = runtime.turn.toolEvents[0];
+  assert.equal(event.status, 'completed');
+  assert.equal(event.output, 'finished');
+  assert.equal(event.exit_code, 0);
+  assert.equal(event.approved, false);
+  assert.equal(event.path, 'file');
+  emit('ai-finished', { session_id: 'claude', text: '完成' });
+  assert.equal(runtime.messages[1].toolEvents[0].status, 'completed');
+  assert.equal(runtime.messages[1].activity[0].tool.output, runtime.messages[1].toolEvents[0].output);
+});
+
+test('中止时会话消息的兼容工具快照和活动轨迹均标记未结束的工具为中断', async () => {
+  const { store, emit } = fixture();
+  await store.start();
+  user(emit, 'claude');
+  emit('ai-tool-event', { session_id: 'claude', id: 'running', tool_name: 'read_file', status: 'running', summary: '读取' });
+  tool(emit, 'claude');
+  emit('ai-error', { session_id: 'claude', aborted: true, message: '已取消' });
+  const message = store.peek('claude').messages[1];
+  assert.deepEqual(plain(message.toolEvents.map(item => item.status)), ['interrupted', 'completed']);
+  assert.deepEqual(plain(message.activity.map(item => item.tool.status)), ['interrupted', 'completed']);
+});
+
+test('主聊天捕获中断轨迹时兼容工具快照同步终态', () => {
+  const pinia = createPinia();
+  const chat = load('src/stores/chat.ts').useChatStore(pinia);
+  const tool = { id: 'run', tool_name: 'run_command', status: 'running', summary: '进行中' };
+  chat.activity.upsertTool(tool);
+  const reply = chat.addMessage('assistant', '已中止', undefined, undefined, [tool]);
+  chat.captureActivity(reply, 'aborted');
+  assert.equal(reply.toolEvents[0].status, 'interrupted');
+  assert.equal(reply.activity[0].tool.status, 'interrupted');
+});
+
+test('Dashboard 活跃主会话与后台主会话统一使用不回退的工具事件合并', () => {
+  const component = fs.readFileSync(path.join(root, 'src/components/Dashboard.vue'), 'utf8');
+  const script = component.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
+  const parsed = ts.createSourceFile('Dashboard.ts', script, ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'upsertToolEvent');
+  const exports = {};
+  const activity = load('src/services/agentActivity.ts');
+  const toolEvents = { value: [] };
+  const chat = { activity: activity.createAgentActivity() };
+  vm.runInNewContext(ts.transpileModule(declaration.getText(parsed) + '\nexports.upsert = upsertToolEvent;', {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
+  }).outputText, { exports, toolEvents, chat, upsertToolSnapshot: activity.upsertToolSnapshot });
+  const base = { id: 'x', tool_name: 'read_file', summary: '读取' };
+  exports.upsert({ ...base, status: 'completed', output: 'done' });
+  exports.upsert({ ...base, status: 'waiting', output: 'old' });
+  assert.equal(toolEvents.value[0].status, 'completed');
+  assert.equal(toolEvents.value[0].output, 'done');
+  assert.match(script, /upsertToolSnapshot\(turn.toolEvents, payload\)/);
+});

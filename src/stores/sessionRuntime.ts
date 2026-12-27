@@ -7,7 +7,7 @@ import { defineStore } from "pinia";
 import { reactive } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn, type Event as TauriEvent } from "@tauri-apps/api/event";
-import { createAgentActivity, legacyActivity, type AgentActivityItem } from "../services/agentActivity";
+import { createAgentActivity, legacyActivity, upsertToolSnapshot, settleToolSnapshot, type AgentActivityItem } from "../services/agentActivity";
 import { restoreActivityPresentation, saveActivityPresentation } from "../services/agentActivityCache";
 import type { Message, MessageAgent, ToolEventItem, AiFinishedPayload } from "./chat";
 import { messageAgentFromPayload } from "./chat";
@@ -245,7 +245,7 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
         content,
         thinking: options.thinking || turn.thinking || undefined,
         timestamp: Date.now(),
-        toolEvents: turn.toolEvents.length ? JSON.parse(JSON.stringify(turn.toolEvents)) : undefined,
+        toolEvents: turn.toolEvents.length ? JSON.parse(JSON.stringify(settleToolSnapshot(turn.toolEvents, options.reason ?? "completed"))) : undefined,
         agent: options.agent ?? null,
         session_id: sessionId,
       };
@@ -348,9 +348,7 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
       if (!runtime) return;
       runtime.turn.loading = true;
       const tool = payload as ToolEventItem;
-      const index = runtime.turn.toolEvents.findIndex((item) => item.id === tool.id);
-      if (index >= 0) runtime.turn.toolEvents[index] = { ...runtime.turn.toolEvents[index], ...tool };
-      else runtime.turn.toolEvents.push(tool);
+      upsertToolSnapshot(runtime.turn.toolEvents, tool);
       runtime.turn.activity.upsertTool(tool);
     });
     await subscribe<AiFinishedPayload & { session_id?: string }>("ai-finished", ({ payload }) => {
