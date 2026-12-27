@@ -129,7 +129,7 @@ export function getAvailableVoices(): Promise<SpeechSynthesisVoice[]> {
 }
 
 export class VoiceController {
-  private recognition: SpeechRecognitionLike | null = null;
+  private listening: { stop: () => void; abort: () => void } | null = null;
 
   async listen(
     settings: VoiceSettings,
@@ -152,7 +152,6 @@ export class VoiceController {
       let stopFallbackTimer: ReturnType<typeof setTimeout> | null = null;
       let stopRequested = false;
       const recognition = new Recognition();
-      this.recognition = recognition;
 
       const clearTimer = (timer: ReturnType<typeof setTimeout> | null) => {
         if (timer) clearTimeout(timer);
@@ -169,9 +168,7 @@ export class VoiceController {
         recognition.onend = null;
         recognition.onerror = null;
         recognition.onresult = null;
-        if (this.recognition === recognition) {
-          this.recognition = null;
-        }
+        if (this.listening === controls) this.listening = null;
         if (error) {
           reject(error);
         } else {
@@ -179,16 +176,33 @@ export class VoiceController {
         }
       };
 
+      const abortRecognition = () => {
+        try { recognition.abort(); } catch { /* The WebView may already have stopped. */ }
+      };
+
       const requestStop = () => {
         if (settled || stopRequested) return;
         stopRequested = true;
         try {
+          stopFallbackTimer = setTimeout(() => {
+            finish();
+            abortRecognition();
+          }, STOP_FALLBACK_MS);
           recognition.stop();
-          stopFallbackTimer = setTimeout(() => finish(), STOP_FALLBACK_MS);
         } catch {
           finish();
+          abortRecognition();
         }
       };
+      const controls = {
+        stop: requestStop,
+        abort: () => {
+          if (settled) return;
+          finish(new Error("语音识别已取消"));
+          abortRecognition();
+        },
+      };
+      this.listening = controls;
 
       // 60秒最大监听时长，防止永久挂起
       listenTimer = setTimeout(() => {
@@ -203,8 +217,12 @@ export class VoiceController {
       recognition.interimResults = true;
       recognition.maxAlternatives = 1;
       recognition.onresult = (event) => {
+        if (settled) return;
+        // 每次事件包含完整结果列表（已确认片段加当前临时片段）。
+        // 重新构建，避免引擎重发旧片段时重复拼接。
+        finalText = "";
         interimText = "";
-        for (let index = event.resultIndex; index < event.results.length; index += 1) {
+        for (let index = 0; index < event.results.length; index += 1) {
           const result = event.results[index];
           const transcript = result[0]?.transcript || "";
           if (result.isFinal) {
@@ -215,7 +233,7 @@ export class VoiceController {
         }
         const currentText = (finalText + interimText).trim();
         onInterim?.(currentText);
-        if (currentText) {
+        if (currentText && !settled && !stopRequested) {
           clearTimer(noSpeechTimer);
           clearTimer(silenceTimer);
           silenceTimer = setTimeout(() => {
@@ -224,13 +242,10 @@ export class VoiceController {
         }
       };
       recognition.onerror = (event) => {
+        if (settled) return;
         const message = formatSpeechError(event.error, event.message);
-        try {
-          recognition.abort();
-        } catch {
-          // Ignore abort failures after a recognition error.
-        }
         finish(new Error(message));
+        abortRecognition();
       };
       recognition.onend = () => finish();
 
@@ -243,23 +258,11 @@ export class VoiceController {
   }
 
   stopListening() {
-    try {
-      this.recognition?.stop();
-    } catch {
-      // stop may throw if recognition is already inactive
-    } finally {
-      this.recognition = null;
-    }
+    this.listening?.stop();
   }
 
   abortListening() {
-    try {
-      this.recognition?.abort();
-    } catch {
-      // Ignore abort failures; the old recognition instance is no longer useful.
-    } finally {
-      this.recognition = null;
-    }
+    this.listening?.abort();
   }
 
   async speak(text: string, settings: VoiceSettings) {

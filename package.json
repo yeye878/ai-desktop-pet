@@ -40,7 +40,8 @@
     "verify:opencode-browser": "node scripts/verify-opencode-browser.cjs",
     "verify:opencode-backend": "cargo test --offline --locked --manifest-path src-tauri/Cargo.toml --lib opencode::tests::mock_provider -- --ignored --nocapture",
     "verify:dsh-backend": "cargo test --manifest-path src-tauri/Cargo.toml --lib dsh::tests::mock_provider -- --ignored --nocapture",
-    "verify:claude-permissions": "cargo test --manifest-path src-tauri/Cargo.toml --lib mcp_permission::tests::claude_cli -- --ignored --nocapture"
+    "verify:claude-permissions": "cargo test --manifest-path src-tauri/Cargo.toml --lib mcp_permission::tests::claude_cli -- --ignored --nocapture",
+    "verify:voice": "node --test scripts/verify-voice.cjs"
   },
   "dependencies": {
     "@lucide/vue": "^1.53.0",

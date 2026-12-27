@@ -64,6 +64,7 @@ let unlistenVoiceSettingsChanged: UnlistenFn | null = null;
 let unlistenTtsSettingsChanged: UnlistenFn | null = null;
 let sendTimeoutId: ReturnType<typeof setTimeout> | null = null;
 let autoListenTimer: ReturnType<typeof setTimeout> | null = null;
+let listeningGeneration = 0;
 
 interface Spark {
   x: number;
@@ -156,6 +157,7 @@ async function beginListening() {
     return;
   }
 
+  const generation = ++listeningGeneration;
   ttsPlayer.stop();
   transcript.value = "";
   interimText.value = "";
@@ -165,8 +167,9 @@ async function beginListening() {
 
   try {
     const result = await voice.listen(settings.value, (text) => {
-      interimText.value = text;
+      if (generation === listeningGeneration) interimText.value = text;
     });
+    if (generation !== listeningGeneration) return;
     transcript.value = result.trim();
     interimText.value = "";
     status.value = "idle";
@@ -181,6 +184,7 @@ async function beginListening() {
       await sendTranscript();
     }
   } catch (err) {
+    if (generation !== listeningGeneration) return;
     interimText.value = "";
     errorText.value = err instanceof Error ? err.message : String(err);
     status.value = "error";
@@ -265,6 +269,8 @@ async function sendTranscript() {
 }
 
 function cancelVoice() {
+  ++listeningGeneration;
+  clearAutoListenTimer();
   clearSendTimeout();
   voice.abortListening();
   ttsPlayer.stop();
@@ -505,6 +511,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  ++listeningGeneration;
   clearSendTimeout();
   clearAutoListenTimer();
   cancelAnimationFrame(animId);
