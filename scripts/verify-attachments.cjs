@@ -207,3 +207,54 @@ test('元数据未就绪时阻止发送，纯文本发送保持原状', async ()
   assert.equal(send.message, '你好');
   assert.deepEqual(send.attachments, []);
 });
+
+test('Windows 网络共享路径忽略斜杠方向与大小写重复，普通路径保持大小写', async () => {
+  const { store, calls } = fixture();
+  await store.add('a', [String.raw`\\Server\Share\Report.pdf`, '//server/share/report.PDF', '/tmp/A.pdf', '/tmp/a.pdf']);
+  assert.equal(store.ensure('a').files.length, 3);
+  assert.equal(calls.find(c => c.command === 'get_file_metadata').args.paths.length, 3);
+});
+
+test('清空草稿后，迟到的附件容量错误不会污染新草稿', async () => {
+  let complete;
+  const { store } = fixture({ metadata: paths => new Promise(resolve => { complete = () => resolve(metadata(paths)); }) });
+  const adding = store.add('a', ['1.txt', '2.txt', '3.txt', '4.txt', '5.txt', '6.txt']);
+  store.clear('a');
+  complete();
+  await adding;
+  assert.equal(store.ensure('a').files.length, 0);
+  assert.equal(store.ensure('a').error, '');
+});
+
+test('清空草稿使仍打开的文件选择器失效，关闭后可重新选择', async () => {
+  let complete;
+  const { store } = fixture({ open: () => new Promise(resolve => { complete = resolve; }) });
+  const selecting = store.pick('a');
+  store.clear('a');
+  assert.equal(store.ensure('a').picking, true);
+  complete(['C:/old.pdf']);
+  await selecting;
+  assert.equal(store.ensure('a').files.length, 0);
+  assert.equal(store.ensure('a').picking, false);
+  const selectingAgain = store.pick('a');
+  complete(['C:/new.pdf']);
+  await selectingAgain;
+  assert.deepEqual(plain(store.ensure('a').files.map(f => f.name)), ['new.pdf']);
+});
+
+test('清空草稿后，迟到的原生选择器失败不会覆盖新草稿错误', async () => {
+  let fail;
+  const { store } = fixture({ open: () => new Promise((resolve, reject) => { fail = reject; }) });
+  const selecting = store.pick('a');
+  store.clear('a');
+  fail(new Error('旧选择器失败'));
+  await selecting;
+  assert.equal(store.ensure('a').error, '');
+});
+
+test('首次访问空草稿也返回响应式对象且之后保持同一身份', () => {
+  const { store } = fixture();
+  const first = store.ensure('new');
+  assert.equal(require('vue').isReactive(first), true);
+  assert.equal(store.ensure('new'), first);
+});

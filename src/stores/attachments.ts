@@ -24,11 +24,14 @@ export interface AttachmentDraft {
 export const useAttachmentsStore = defineStore("attachments", () => {
   const drafts = reactive<Record<string, AttachmentDraft>>({});
   const attemptedPreviews = new WeakSet<PendingFile>();
+  const generations = new WeakMap<AttachmentDraft, number>();
+  const generation = (draft: AttachmentDraft) => generations.get(draft) ?? 0;
   let nextId = 0;
-  const pathKey = (path: string) => /^[a-z]:[\\/]|^\\\\/i.test(path) ? path.replace(/\\/g, "/").toLowerCase() : path;
+  const pathKey = (path: string) => /^[a-z]:[\\/]|^[\\/]{2}[^\\/]+[\\/]/i.test(path) ? path.replace(/\\/g, "/").toLowerCase() : path;
 
   function ensure(key: string): AttachmentDraft {
-    return drafts[key] ?? (drafts[key] = { files: [], error: "", picking: false });
+    if (!drafts[key]) drafts[key] = { files: [], error: "", picking: false };
+    return drafts[key];
   }
 
   function remove(key: string, id: string) {
@@ -38,6 +41,7 @@ export const useAttachmentsStore = defineStore("attachments", () => {
 
   function clear(key: string) {
     const draft = ensure(key);
+    generations.set(draft, generation(draft) + 1);
     draft.files = [];
     draft.error = "";
   }
@@ -45,6 +49,7 @@ export const useAttachmentsStore = defineStore("attachments", () => {
   async function add(key: string, paths: string[]) {
     if (!paths.length) return;
     const draft = ensure(key);
+    const startedAt = generation(draft);
     draft.error = "";
     const errors: string[] = [];
     const reserved: PendingFile[] = [];
@@ -67,6 +72,7 @@ export const useAttachmentsStore = defineStore("attachments", () => {
     }
     try {
       const metadata = await invoke<FileMetadata[]>("get_file_metadata", { paths: reserved.map((file) => file.path) });
+      if (generation(draft) !== startedAt) return;
       for (const reservedFile of reserved) {
         // 用户可在读取元数据期间移除、清空或切换会话；旧请求不得复活已移除的文件。
         const file = draft.files.find((item) => item.id === reservedFile.id);
@@ -88,6 +94,7 @@ export const useAttachmentsStore = defineStore("attachments", () => {
         if (file.isImage) file.previewUrl = convertFileSrc(meta.path);
       }
     } catch (cause) {
+      if (generation(draft) !== startedAt) return;
       const stillPresent = reserved.some((file) => draft.files.some((item) => item.id === file.id));
       for (const file of reserved) remove(key, file.id);
       if (stillPresent) errors.push(`获取文件信息失败: ${String(cause)}`);
@@ -98,12 +105,13 @@ export const useAttachmentsStore = defineStore("attachments", () => {
   async function pick(key: string, addPaths: (paths: string[]) => Promise<void> = (paths) => add(key, paths)) {
     const draft = ensure(key);
     if (draft.picking) return;
+    const startedAt = generation(draft);
     draft.picking = true;
     try {
       const selected = await open({ multiple: true, directory: false, title: "添加附件" });
-      if (selected) await addPaths(Array.isArray(selected) ? selected : [selected]);
+      if (selected && generation(draft) === startedAt) await addPaths(Array.isArray(selected) ? selected : [selected]);
     } catch (cause) {
-      draft.error = `选择文件失败: ${String(cause)}`;
+      if (generation(draft) === startedAt) draft.error = `选择文件失败: ${String(cause)}`;
     } finally {
       draft.picking = false;
     }
