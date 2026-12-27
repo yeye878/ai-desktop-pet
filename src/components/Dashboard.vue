@@ -969,6 +969,9 @@ const AGENT_AVATARS = [
   "🎨", "💼", "🧭", "🛠️", "🧠", "🕵️", "🎯", "✈️",
 ];
 const agentEditorOpen = ref(false);
+let agentEditorRevision = 0;
+let agentToolRevision = 0;
+const agentSaving = ref(false);
 const editingAgentId = ref<string | null>(null);
 const agentDraft = ref({
   id: "",
@@ -1053,6 +1056,7 @@ async function configureBuiltinAgent(agent: Agent) {
 
 function openAgentEditor(agent?: Agent) {
   if (agent?.is_builtin) return;
+  ++agentEditorRevision;
   if (agent) {
     editingAgentId.value = agent.id;
     agentDraft.value = {
@@ -1087,11 +1091,13 @@ function openAgentEditor(agent?: Agent) {
 }
 
 function closeAgentEditor() {
+  ++agentEditorRevision;
   agentEditorOpen.value = false;
   scrollAgentsToTop();
 }
 
 function toggleAgentTool(toolId: string, enabled: boolean) {
+  ++agentToolRevision;
   const set = new Set(agentDraft.value.allowed_tools);
   if (enabled) set.add(toolId);
   else set.delete(toolId);
@@ -1099,6 +1105,7 @@ function toggleAgentTool(toolId: string, enabled: boolean) {
 }
 
 async function saveAgentDraft() {
+  if (agentSaving.value) return;
   agentSaveError.value = "";
   const name = agentDraft.value.name.trim();
   if (!name) {
@@ -1114,6 +1121,9 @@ async function saveAgentDraft() {
     agentSaveError.value = "请填写完整的 provider/model，或留空使用 OpenCode 默认模型。";
     return;
   }
+  const revision = agentEditorRevision;
+  const submitted = JSON.stringify(agentDraft.value);
+  agentSaving.value = true;
   try {
     const now = Math.floor(Date.now() / 1000);
     await agentsStore.upsert({
@@ -1126,15 +1136,19 @@ async function saveAgentDraft() {
       backend: agentDraft.value.backend,
       api_profile_id: agentDraft.value.api_profile_id,
       is_builtin: false,
-      allowed_tools: agentDraft.value.allowed_tools,
+      allowed_tools: [...agentDraft.value.allowed_tools],
       created_at: now,
       updated_at: now,
     });
+    if (revision !== agentEditorRevision || JSON.stringify(agentDraft.value) !== submitted) return;
+    ++agentEditorRevision;
     agentEditorOpen.value = false;
     agentSaved.value = true;
     setTimeout(() => (agentSaved.value = false), 2000);
   } catch (e) {
-    agentSaveError.value = String(e);
+    if (revision === agentEditorRevision) agentSaveError.value = String(e);
+  } finally {
+    agentSaving.value = false;
   }
 }
 
@@ -1155,10 +1169,13 @@ async function deleteAgentDraft(agent: Agent) {
 async function generateAgentFromDesc() {
   const desc = agentGenDesc.value.trim();
   if (!desc || agentGenLoading.value) return;
+  const revision = agentEditorRevision;
   agentGenLoading.value = true;
   agentGenError.value = "";
   try {
     const spec = await agentsStore.generateSpec(desc);
+    if (revision !== agentEditorRevision || activePage.value !== "agents" || agentGenDesc.value.trim() !== desc) return;
+    ++agentEditorRevision;
     editingAgentId.value = null;
     agentDraft.value = {
       id: "agent-" + Date.now().toString(36),
@@ -1176,7 +1193,7 @@ async function generateAgentFromDesc() {
     agentEditorOpen.value = true;
     scrollAgentsToTop();
   } catch (e) {
-    agentGenError.value = String(e);
+    if (revision === agentEditorRevision && agentGenDesc.value.trim() === desc) agentGenError.value = String(e);
   } finally {
     agentGenLoading.value = false;
   }
@@ -1186,12 +1203,16 @@ async function generateAgentFromDesc() {
 const agentCompleteLoading = ref(false);
 async function completeAgentDraft() {
   const draft = agentDraft.value;
+  const initial = { ...draft, allowed_tools: [...draft.allowed_tools] };
+  const revision = agentEditorRevision;
+  const toolRevision = agentToolRevision;
   const brief = [
     draft.name.trim() && `名字：${draft.name.trim()}`,
     draft.description.trim() && `定位：${draft.description.trim()}`,
     draft.system_prompt.trim() && `已有设定（请在此基础上扩写完善）：${draft.system_prompt.trim()}`,
   ].filter(Boolean).join("\n");
-  if (!brief || agentCompleteLoading.value) {
+  if (agentCompleteLoading.value) return;
+  if (!brief) {
     agentSaveError.value = "先写个名字或一句话描述，AI 才知道要补全什么";
     return;
   }
@@ -1199,17 +1220,20 @@ async function completeAgentDraft() {
   agentSaveError.value = "";
   try {
     const spec = await agentsStore.generateSpec(brief);
+    if (revision !== agentEditorRevision || !agentEditorOpen.value || agentDraft.value !== draft) return;
+    const current = agentDraft.value;
     agentDraft.value = {
-      ...draft,
-      // 用户已经起好的名字不改，避免 @ 习惯被打乱
-      name: draft.name.trim() || spec.name || "新智能体",
-      avatar: draft.avatar && draft.avatar !== "🤖" ? draft.avatar : spec.avatar || "🤖",
-      description: draft.description.trim() || spec.description || "",
-      system_prompt: spec.system_prompt || draft.system_prompt,
-      allowed_tools: draft.allowed_tools.length ? draft.allowed_tools : spec.allowed_tools || [],
+      ...current,
+      // 请求发出后仍可编辑；只补全没有被用户改动的字段。
+      name: current.name === initial.name && !current.name.trim() ? spec.name || "新智能体" : current.name,
+      avatar: current.avatar === initial.avatar && (!current.avatar || current.avatar === "🤖") ? spec.avatar || "🤖" : current.avatar,
+      description: current.description === initial.description && !current.description.trim() ? spec.description || "" : current.description,
+      system_prompt: current.system_prompt === initial.system_prompt ? spec.system_prompt || current.system_prompt : current.system_prompt,
+      allowed_tools: toolRevision === agentToolRevision && !initial.allowed_tools.length && !current.allowed_tools.length
+        ? spec.allowed_tools || [] : current.allowed_tools,
     };
   } catch (e) {
-    agentSaveError.value = String(e);
+    if (revision === agentEditorRevision) agentSaveError.value = String(e);
   } finally {
     agentCompleteLoading.value = false;
   }
@@ -5331,7 +5355,7 @@ ttsPlayer.dispose();
                   <span v-if="agentSaveError" class="dash-agents-gen-error" role="alert">{{ agentSaveError }}</span>
                   <span v-else class="dash-agents-editor-save-hint">保存后即可在主对话中 @{{ agentDraft.name || "名字" }} 召唤</span>
                   <button type="button" class="dash-agent-secondary-btn" @click="closeAgentEditor()">取消</button>
-                  <button type="submit" class="dash-primary-btn dash-agent-save-btn"><AppIcon name="check" :size="14" /> 保存智能体</button>
+                  <button type="submit" class="dash-primary-btn dash-agent-save-btn" :disabled="agentSaving"><AppIcon name="check" :size="14" /> {{ agentSaving ? "保存中…" : "保存智能体" }}</button>
                 </div>
               </form>
             </div>

@@ -83,6 +83,7 @@ test("agent editor accepts designer and rejects whitespace or @ in names", async
     const saved = [];
     const state = {
       agentSaveError: { value: "" }, agentEditorOpen: { value: true }, agentSaved: { value: false },
+      agentSaving: { value: false }, agentEditorRevision: 0,
       agentDraft: { value: { id: "test", name, avatar: "🤖", description: "", system_prompt: "", model: "", allowed_tools: [] } },
       agentsStore: { upsert: async (agent) => saved.push(agent) }, setTimeout: () => 0,
     };
@@ -293,4 +294,77 @@ test("built-in CLI agents resolve both lowercase and display-case mentions", asy
   assert.equal(store.findByName("DSH").id, "builtin-dsh");
   assert.equal(store.findByName("dsh").id, "builtin-dsh");
   assert.equal(store.mentionName(store.findByName("dsh")), "dsh");
+});
+
+function agentEditorFixture() {
+  const ref = value => ({ value });
+  const original = { id: "a", name: "原角色", avatar: "🤖", description: "", system_prompt: "初稿", model: "", backend: "direct_api", api_profile_id: "", allowed_tools: [] };
+  const pending = [];
+  const state = {
+    agentEditorOpen: ref(true), editingAgentId: ref("a"), agentDraft: ref({ ...original }),
+    agentEditorRevision: 0, agentToolRevision: 0, agentSaveError: ref(""), agentSaved: ref(false),
+    agentSaving: ref(false), agentGenDesc: ref("一句话角色"), agentGenLoading: ref(false), agentGenError: ref(""),
+    agentCompleteLoading: ref(false), activePage: ref("agents"),
+    agentsStore: { generateSpec: () => new Promise((resolve, reject) => pending.push({ resolve, reject })), upsert: () => new Promise((resolve, reject) => pending.push({ resolve, reject })) },
+    scrollAgentsToTop() {}, setTimeout() {},
+  };
+  const names = ["openAgentEditor", "closeAgentEditor", "toggleAgentTool", "saveAgentDraft", "generateAgentFromDesc", "completeAgentDraft"];
+  const declarations = names.map(name => {
+    const { node, source } = componentNode("src/components/Dashboard.vue", node => ts.isFunctionDeclaration(node) && node.name?.text === name);
+    return node.getText(source);
+  });
+  const api = evaluate(declarations.join("\n") + "\nObject.assign(exports, {" + names.join(",") + "});", state);
+  return { api, state, pending, original };
+}
+const generatedAgent = { name: "AI 名称", avatar: "📝", description: "AI 简介", system_prompt: "AI 提示词", allowed_tools: ["read_file"] };
+
+test("智能体补全期间切换角色，旧结果不会覆盖新角色", async () => {
+  const { api, state, pending } = agentEditorFixture();
+  const completion = api.completeAgentDraft();
+  api.closeAgentEditor();
+  api.openAgentEditor({ id: "b", name: "新角色", avatar: "🐾", description: "", system_prompt: "新提示", model: "", allowed_tools: [], is_builtin: false });
+  pending[0].resolve(generatedAgent);
+  await completion;
+  assert.equal(state.agentDraft.value.id, "b");
+  assert.equal(state.agentDraft.value.system_prompt, "新提示");
+});
+
+test("补全不覆盖请求期间用户输入的新提示词、名称和撤销的工具选择", async () => {
+  const { api, state, pending } = agentEditorFixture();
+  const completion = api.completeAgentDraft();
+  state.agentDraft.value.name = "用户改名";
+  state.agentDraft.value.system_prompt = "用户新提示";
+  state.agentDraft.value.model = "new-model";
+  api.toggleAgentTool("read_file", true);
+  api.toggleAgentTool("read_file", false);
+  pending[0].resolve(generatedAgent);
+  await completion;
+  assert.equal(state.agentDraft.value.name, "用户改名");
+  assert.equal(state.agentDraft.value.system_prompt, "用户新提示");
+  assert.equal(state.agentDraft.value.model, "new-model");
+  assert.deepEqual(plain(state.agentDraft.value.allowed_tools), []);
+  assert.equal(state.agentDraft.value.description, "AI 简介");
+});
+
+test("AI 生成新智能体时手动打开编辑器，迟到生成结果不会顶掉正在编辑的角色", async () => {
+  const { api, state, pending } = agentEditorFixture();
+  api.closeAgentEditor();
+  const generation = api.generateAgentFromDesc();
+  api.openAgentEditor({ id: "b", name: "手动角色", avatar: "🐾", description: "", system_prompt: "自定义", model: "", allowed_tools: [], is_builtin: false });
+  pending[0].resolve(generatedAgent);
+  await generation;
+  assert.equal(state.agentDraft.value.id, "b");
+  assert.equal(state.agentDraft.value.name, "手动角色");
+});
+
+test("保存过程中重新编辑不会关闭或改写新草稿，重复保存不发第二次请求", async () => {
+  const { api, state, pending } = agentEditorFixture();
+  const saving = api.saveAgentDraft();
+  const duplicate = api.saveAgentDraft();
+  assert.equal(pending.length, 1);
+  state.agentDraft.value.system_prompt = "更晚的修改";
+  pending[0].resolve();
+  await Promise.all([saving, duplicate]);
+  assert.equal(state.agentEditorOpen.value, true);
+  assert.equal(state.agentDraft.value.system_prompt, "更晚的修改");
 });
