@@ -996,6 +996,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  ttsPreviewPlayer.dispose();
   unlistenSwitchTab?.();
 });
 </script>

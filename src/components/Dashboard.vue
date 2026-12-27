@@ -3929,7 +3929,7 @@ onUnmounted(() => {
   unlistenVoiceSettingsChanged?.();
   unlistenTtsSettingsChanged?.();
   unlistenSkillActivated?.();
-ttsPlayer.stop();
+ttsPlayer.dispose();
 });
 </script>
 

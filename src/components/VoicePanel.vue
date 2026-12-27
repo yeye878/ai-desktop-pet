@@ -516,7 +516,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("voice-settings-changed", handleSettingsChanged);
   window.removeEventListener("tts-settings-changed", handleSettingsChanged);
   voice.abortListening();
-  ttsPlayer.stop();
+  ttsPlayer.dispose();
   isSending.value = false;
   chat.isLoading = false;
 });
