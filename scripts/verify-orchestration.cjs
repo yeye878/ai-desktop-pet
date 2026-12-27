@@ -757,3 +757,119 @@ test('任务卡/详情的原因与计时文案映射齐全，回退优先级与�
     assert.ok(detail.includes(needle), `详情面板应展示 ${needle}`);
   }
 });
+
+
+function listenerFixture(register, commands = {}) {
+  const registered = new Map();
+  const mocks = {
+    '@tauri-apps/api/core': { invoke: async (cmd, args) => commands[cmd] ? commands[cmd](args) : 'direct' },
+    '@tauri-apps/api/event': { listen: async (event, handler) => {
+      const unlisten = () => { if (registered.get(event) === handler) registered.delete(event); };
+      registered.set(event, handler);
+      return register ? register(event, unlisten, handler) : unlisten;
+    } },
+  };
+  const pinia = createPinia();
+  setActivePinia(pinia);
+  return { store: load('src/stores/orchestration.ts', mocks).useOrchestrationStore(pinia), registered };
+}
+
+test('并发启动必须等待完整监听注册，避免窗口绑定时漏掉调度事件', async () => {
+  let release;
+  const { store, registered } = listenerFixture((event, done) => event === 'orchestration-run-started' ? new Promise(resolve => { release = () => resolve(done); }) : done);
+  const first = store.start();
+  let secondReady = false;
+  const second = store.start().then(() => { secondReady = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(secondReady, false);
+  release();
+  await Promise.all([first, second]);
+  assert.equal(registered.size, 5);
+  store.stop();
+  assert.equal(registered.size, 0);
+});
+
+test('部分监听注册失败会释放旧监听并允许再次启动', async () => {
+  let fail = true;
+  const { store, registered } = listenerFixture((event, done) => {
+    if (event === 'orchestration-activity' && fail) {
+      done();
+      throw new Error('监听失败');
+    }
+    return done;
+  });
+  await assert.rejects(store.start(), /监听失败/);
+  assert.equal(registered.size, 0);
+  fail = false;
+  await store.start();
+  assert.equal(registered.size, 5);
+  store.stop();
+});
+
+test('启动过程中停止，迟到的注册和事件都不得污染已停止的 store', async () => {
+  let release;
+  let stale;
+  const { store, registered } = listenerFixture((event, done, handler) => {
+    if (event === 'orchestration-run-started') {
+      stale = handler;
+      return new Promise(resolve => { release = () => resolve(done); });
+    }
+    return done;
+  });
+  const starting = store.start();
+  await new Promise(resolve => setImmediate(resolve));
+  store.stop();
+  stale({ payload: { session_id: 'session-main', run_id: 'old' } });
+  release();
+  await starting;
+  assert.equal(registered.size, 0);
+  assert.equal(store.activeBySession['session-main'], undefined);
+});
+
+test('清空会话后，不会再尝试取消旧任务或恢复旧快照', async () => {
+  let finish;
+  const { store, calls } = fixture({
+    get_orchestrated_run: () => snapshot(),
+    cancel_orchestrated_run: () => finish ? false : new Promise(resolve => { finish = resolve; }),
+  });
+  await store.refresh('run-1');
+  const cancelling = store.cancel('run-1');
+  store.clearSessions();
+  finish(false);
+  assert.equal(await cancelling, false);
+  assert.deepEqual(Object.keys(store.runs), []);
+  assert.equal(calls.filter(c => c.cmd === 'cancel_orchestrated_run').length, 1);
+});
+
+
+test('清空会话会取消正在等待的批量刷新中剩余的旧任务', async () => {
+  let finish;
+  const { store, emit, wait, calls } = fixture({
+    get_orchestrated_run: ({ runId }) => runId === 'old-1' ? new Promise(resolve => { finish = resolve; }) : snapshot({ run_id: runId }),
+  });
+  await store.start();
+  for (const run_id of ['old-1', 'old-2']) emit('orchestration-event', { run_id, seq: 1, type: 'run.progress' });
+  await wait(300);
+  assert.equal(typeof finish, 'function');
+  store.clearSessions();
+  finish(snapshot({ run_id: 'old-1' }));
+  await wait(30);
+  assert.deepEqual(Object.keys(store.runs), []);
+  assert.equal(calls.filter(c => c.cmd === 'get_orchestrated_run').length, 1);
+  store.stop();
+});
+
+test('终态事件的旧刷新失败后，不会再次调度并复活已清空任务', async () => {
+  let fail;
+  const { store, emit, wait, calls } = fixture({
+    get_orchestrated_run: () => fail ? snapshot() : new Promise((resolve, reject) => { fail = reject; }),
+  });
+  await store.start();
+  emit('orchestration-run-finished', { run_id: 'run-1', session_id: 'session-main' });
+  store.clearSessions();
+  fail(new Error('旧任务已删除'));
+  await wait(300);
+  assert.deepEqual(Object.keys(store.runs), []);
+  assert.equal(calls.filter(c => c.cmd === 'get_orchestrated_run').length, 1);
+  store.stop();
+});

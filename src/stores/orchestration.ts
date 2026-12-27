@@ -1,7 +1,7 @@
 /** 智能调度任务 store：按 run 管理快照、实时节点过程流与事件游标；快照+seq 补齐，不只靠实时广播。 */
 import { defineStore } from "pinia";
 import { reactive, ref } from "vue";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen, type Event as TauriEvent, type UnlistenFn } from "@tauri-apps/api/event";
 import * as api from "../services/orchestration";
 import { createAgentActivity, type AgentActivityItem, type AgentActivityTool } from "../services/agentActivity";
 import type {
@@ -63,6 +63,8 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
   const handoffByRun = reactive<Record<string, AssessmentHandoff>>({});
   const detailRunId = ref<string | null>(null);
   let started = false;
+  let listenerEpoch = 0;
+  let startPromise: Promise<void> | null = null;
   let listeners: UnlistenFn[] = [];
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   const pendingRefresh = new Set<string>();
@@ -84,8 +86,9 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
 
   async function refresh(runId: string) {
     const atStart = generation;
+    const epoch = listenerEpoch;
     const snapshot = await api.getRun(runId);
-    if (generation !== atStart || snapshot.run_id !== runId) return;
+    if (generation !== atStart || listenerEpoch !== epoch || snapshot.run_id !== runId) return;
     const previous = runs[runId];
     if (previous && (previous.state_revision > snapshot.state_revision ||
       (previous.state_revision === snapshot.state_revision && previous.latest_seq > snapshot.latest_seq))) return;
@@ -107,11 +110,14 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
   function scheduleRefresh(runId: string) {
     pendingRefresh.add(runId);
     if (refreshTimer) return;
+    const atStart = generation;
+    const epoch = listenerEpoch;
     refreshTimer = setTimeout(async () => {
       refreshTimer = null;
       const ids = [...pendingRefresh];
       pendingRefresh.clear();
       for (const id of ids) {
+        if (generation !== atStart || listenerEpoch !== epoch) return;
         try {
           await refresh(id);
         } catch {
@@ -275,46 +281,68 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
     detailRunId.value = null;
   }
 
-  async function start() {
-    if (started) return;
-    started = true;
-    await loadMode();
-    listeners.push(
-      await listen<{ session_id: string; task_id: string; run_id: string }>("orchestration-run-started", ({ payload }) => {
+  function start(): Promise<void> {
+    if (started) return Promise.resolve();
+    if (startPromise) return startPromise;
+    const epoch = ++listenerEpoch;
+    const request = registerListeners(epoch).then(() => {
+      if (epoch === listenerEpoch) started = true;
+    }).catch(error => {
+      if (epoch === listenerEpoch) stop();
+      throw error;
+    }).finally(() => {
+      if (startPromise === request) startPromise = null;
+    });
+    startPromise = request;
+    return request;
+  }
+
+  async function registerListeners(epoch: number) {
+    const subscribe = async <T>(event: string, callback: (event: TauriEvent<T>) => void) => {
+      if (epoch !== listenerEpoch) return;
+      const unlisten = await listen<T>(event, payload => {
+        if (epoch === listenerEpoch) callback(payload);
+      });
+      if (epoch !== listenerEpoch) unlisten();
+      else listeners.push(unlisten);
+    };
+    const initialMode = await api.getMode().catch(() => "direct" as const);
+    if (epoch !== listenerEpoch) return;
+    mode.value = initialMode;
+    await subscribe<{ session_id: string; task_id: string; run_id: string }>("orchestration-run-started", ({ payload }) => {
+      activeBySession[payload.session_id] = payload.run_id;
+      scheduleRefresh(payload.run_id);
+    });
+    await subscribe<OrchestrationEvent>("orchestration-event", ({ payload }) => {
+      // 按 run_id + seq 去重补齐；快照刷新以数据库为当前事实。
+      applyLifecycleEvent(payload);
+      scheduleRefresh(payload.run_id);
+    });
+    await subscribe<OrchestrationActivityEvent>("orchestration-activity", ({ payload }) => {
+      applyActivityEvent(payload);
+    });
+    await subscribe<{ run_id: string; session_id?: string }>("orchestration-run-finished", ({ payload }) => {
+      if (payload.session_id && payload.run_id && !activeBySession[payload.session_id]) {
         activeBySession[payload.session_id] = payload.run_id;
-        scheduleRefresh(payload.run_id);
-      }),
-    );
-    listeners.push(
-      await listen<OrchestrationEvent>("orchestration-event", ({ payload }) => {
-        // 按 run_id + seq 去重补齐；快照刷新以数据库为当前事实。
-        applyLifecycleEvent(payload);
-        scheduleRefresh(payload.run_id);
-      }),
-    );
-    listeners.push(
-      await listen<OrchestrationActivityEvent>("orchestration-activity", ({ payload }) => {
-        applyActivityEvent(payload);
-      }),
-    );
-    listeners.push(
-      await listen<{ run_id: string; session_id?: string }>("orchestration-run-finished", ({ payload }) => {
-        if (payload.session_id && payload.run_id && !activeBySession[payload.session_id]) {
-          activeBySession[payload.session_id] = payload.run_id;
-        }
-        if (payload.run_id) {
-          void refresh(payload.run_id).catch(() => scheduleRefresh(payload.run_id));
-        }
-      }),
-    );
-    listeners.push(
-      await listen<OrchestrationMode>("orchestration-mode-changed", ({ payload }) => {
-        mode.value = payload;
-      }),
-    );
+      }
+      if (payload.run_id) {
+        const atStart = generation;
+        void refresh(payload.run_id).catch(() => {
+          if (generation === atStart && epoch === listenerEpoch) scheduleRefresh(payload.run_id);
+        });
+      }
+    });
+    await subscribe<OrchestrationMode>("orchestration-mode-changed", ({ payload }) => {
+      mode.value = payload;
+    });
   }
 
   function stop() {
+    listenerEpoch++;
+    startPromise = null;
+    pendingRefresh.clear();
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = null;
     listeners.splice(0).forEach((unlisten) => unlisten());
     started = false;
   }
@@ -338,18 +366,24 @@ export const useOrchestrationStore = defineStore("orchestration", () => {
   }
 
   async function cancel(runId: string): Promise<boolean> {
+    const atStart = generation;
     if (!runs[runId]) {
       await refresh(runId).catch(() => {});
     }
+    if (generation !== atStart) return false;
     let ok = await api.cancelRun(runId, runs[runId]?.state_revision ?? 0);
     for (let attempt = 0; !ok && attempt < 2; attempt += 1) {
+      if (generation !== atStart) return ok;
       const latest = await api.getRun(runId).catch(() => null);
+      if (generation !== atStart) return ok;
       if (!latest) break;
       runs[runId] = latest;
       if (api.TERMINAL_STATES.includes(latest.state)) break;
       ok = await api.cancelRun(runId, latest.state_revision);
     }
-    await refresh(runId).catch(() => scheduleRefresh(runId));
+    if (generation === atStart) await refresh(runId).catch(() => {
+      if (generation === atStart) scheduleRefresh(runId);
+    });
     return ok;
   }
 
