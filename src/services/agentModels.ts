@@ -191,14 +191,15 @@ function normalizeCatalog(raw: unknown, slot: AgentModelSlot): AgentModelCatalog
  * force = true 供弹层里的刷新按钮强制重新探测（对应 Rust 端 force 参数）。
  */
 export async function fetchAgentModelCatalog(slot: AgentModelSlot, force = false): Promise<AgentModelCatalog> {
-  const cached = cache.get(slot);
-  if (!force && cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.catalog;
   const pending = inFlight.get(slot);
   if (!force && pending) return pending;
+  const cached = cache.get(slot);
+  if (!force && cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.catalog;
   const request: Promise<AgentModelCatalog> = invoke<unknown>("get_agent_model_catalog", { slot, force })
     .then((raw) => {
       const catalog = normalizeCatalog(raw, slot);
-      cache.set(slot, { catalog, at: Date.now() });
+      // A forced refresh or cache invalidation may supersede this request.
+      if (inFlight.get(slot) === request) cache.set(slot, { catalog, at: Date.now() });
       return catalog;
     })
     .finally(() => {

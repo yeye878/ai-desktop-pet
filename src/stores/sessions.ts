@@ -2,6 +2,7 @@ import { defineStore } from "pinia";
 import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { compareSessions } from "../services/sessionLabels";
 
 /** 控制台里的对话窗口槽位：主对话 + 四个内置 CLI agent 窗口。 */
 export type ChatSlot = "main" | "claude" | "codex" | "dsh" | "opencode";
@@ -58,7 +59,7 @@ export const SLOT_DEFAULT_AGENT: Record<Exclude<ChatSlot, "main">, string> = {
 export const AGENT_SLOTS: Array<Exclude<ChatSlot, "main">> = ["claude", "codex", "dsh", "opencode"];
 
 function sortSessions(items: ChatSession[]): ChatSession[] {
-  return [...items].sort((left, right) => right.updated_at - left.updated_at);
+  return [...items].sort(compareSessions);
 }
 
 /**

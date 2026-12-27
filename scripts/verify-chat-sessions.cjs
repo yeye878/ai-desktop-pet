@@ -755,3 +755,14 @@ test("ChatBubble sync-chat-message 只接收当前活跃主会话的广播", () 
   handler({ payload: { role: "assistant", content: "旧格式广播" } });
   assert.equal(chat.messages.length, 2);
 });
+
+test("会话列表与主会话回退都兼容混合秒/毫秒时间戳", async () => {
+  const backend = createBackend({ sessions: [
+    makeSession({ id: "old-ms", updated_at: 1700000000000 }),
+    makeSession({ id: "new-sec", updated_at: 1700000060 }),
+  ] });
+  const store = loadSessionsStore(backend);
+  await store.load();
+  assert.equal(store.activeMain().id, "new-sec");
+  assert.deepEqual(plain(store.bySlot("main").map(s => s.id)), ["new-sec", "old-ms"]);
+});

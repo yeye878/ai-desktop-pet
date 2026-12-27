@@ -21,6 +21,8 @@ export const speakingText = ref("");
 export const activePlaybackId = ref(0);
 
 let subscribed = false;
+let subscribing: Promise<void> | null = null;
+let subscriptionVersion = 0;
 let unlistenStarted: (() => void) | null = null;
 let unlistenEnded: (() => void) | null = null;
 
@@ -47,13 +49,43 @@ function applyEnded(payload: PlaybackEventPayload | undefined) {
  */
 export async function ensurePlaybackSubscription() {
   if (subscribed) return;
-  subscribed = true;
-  unlistenStarted = await listen<PlaybackEventPayload>("tts-playback-started", (event) => {
-    applyStarted(event.payload);
-  });
-  unlistenEnded = await listen<PlaybackEventPayload>("tts-playback-ended", (event) => {
-    applyEnded(event.payload);
-  });
+  if (subscribing) return subscribing;
+  const version = ++subscriptionVersion;
+  const request = (async () => {
+    let started: (() => void) | null = null;
+    let ended: (() => void) | null = null;
+    try {
+      started = await listen<PlaybackEventPayload>("tts-playback-started", (event) => {
+        if (version === subscriptionVersion) applyStarted(event.payload);
+      });
+      if (version !== subscriptionVersion) return;
+      ended = await listen<PlaybackEventPayload>("tts-playback-ended", (event) => {
+        if (version === subscriptionVersion) applyEnded(event.payload);
+      });
+      if (version !== subscriptionVersion) return;
+      unlistenStarted = started;
+      unlistenEnded = ended;
+      started = null;
+      ended = null;
+      subscribed = true;
+    } catch (error) {
+      if (version === subscriptionVersion) {
+        subscriptionVersion++;
+        resetPlaybackState();
+      }
+      throw error;
+    } finally {
+      // Unregister partial or superseded subscriptions, even after dispose().
+      started?.();
+      ended?.();
+    }
+  })();
+  subscribing = request;
+  try {
+    await request;
+  } finally {
+    if (subscribing === request) subscribing = null;
+  }
 }
 
 export function resetPlaybackState() {
@@ -63,6 +95,8 @@ export function resetPlaybackState() {
 }
 
 export function disposePlaybackSubscription() {
+  subscriptionVersion++;
+  subscribing = null;
   unlistenStarted?.();
   unlistenEnded?.();
   unlistenStarted = null;

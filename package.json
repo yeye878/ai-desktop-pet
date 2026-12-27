@@ -14,6 +14,7 @@
     "verify:agent-model-catalog": "node --test scripts/verify-agent-model-catalog.cjs",
     "verify:chat-sessions": "node --test scripts/verify-chat-sessions.cjs",
     "verify:session-runtime": "node --test scripts/verify-session-runtime.cjs",
+    "verify:tts-playback": "node --test scripts/verify-tts-playback.cjs",
     "verify:session-labels": "node --test scripts/verify-session-labels.cjs",
     "verify:session-layout-browser": "node scripts/verify-session-layout-browser.cjs",
     "verify:window-resize-browser": "node scripts/verify-window-resize-browser.cjs",

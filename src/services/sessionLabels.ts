@@ -32,6 +32,7 @@ const WEEK_MS = 7 * DAY_MS;
 
 /** 秒/毫秒统一换算成毫秒。 */
 function toMilliseconds(timestamp: number): number {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return 0;
   return timestamp < SECOND_TIMESTAMP_LIMIT ? timestamp * 1000 : timestamp;
 }
 
@@ -74,8 +75,8 @@ export function sessionMeta(
 }
 
 /** 组内排序：updated_at 降序，同一时间戳按 id 升序，保证顺序稳定。 */
-function compareSessions(left: ChatSession, right: ChatSession): number {
-  const diff = right.updated_at - left.updated_at;
+export function compareSessions(left: ChatSession, right: ChatSession): number {
+  const diff = toMilliseconds(right.updated_at) - toMilliseconds(left.updated_at);
   if (diff !== 0) return diff;
   if (left.id === right.id) return 0;
   return left.id < right.id ? -1 : 1;

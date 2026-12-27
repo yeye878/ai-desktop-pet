@@ -3578,7 +3578,7 @@ onMounted(async () => {
   try { await sessions.startSync(); } catch (error) { console.error("加载会话列表失败", error); }
   unlistenWeatherUpdate = await listen<WeatherUpdateEvent>("weather-update", handleWeatherUpdate);
   // 播放状态由后端事件驱动；必须在挂载时就订阅，否则首个播报会整段没有状态反馈。
-  void ensurePlaybackSubscription();
+  void ensurePlaybackSubscription().catch(error => console.warn("TTS playback subscription failed:", error));
 
   resetTaskDraftTime();
   loadSystemInfo();

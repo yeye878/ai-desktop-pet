@@ -236,3 +236,14 @@ test("filterSessions：保持输入顺序并原样过滤", () => {
   assert.deepEqual(plain(filterSessions(sessions, "codex")), []);
   assert.deepEqual(sessions.map((session) => session.id), ["s1", "s2", "s3"], "过滤不应改动输入数组");
 });
+
+test("groupSessions：混合秒/毫秒时间戳按实际时间排序，非法时间放末尾", () => {
+  const sessions = [
+    makeSession({ id: "older-ms", updated_at: 1700000000000 }),
+    makeSession({ id: "newer-sec", updated_at: 1700000060 }),
+    makeSession({ id: "invalid", updated_at: NaN }),
+    makeSession({ id: "same-ms", updated_at: 1700000060000 }),
+  ];
+  assert.deepEqual(Array.from(groupSessions(sessions)[0].sessions, s => s.id),
+    ["newer-sec", "same-ms", "older-ms", "invalid"]);
+});

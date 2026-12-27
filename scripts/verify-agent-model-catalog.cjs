@@ -1005,3 +1005,45 @@ test("Dashboard 独立窗口锁定固定内置智能体并自愈历史串台会�
   const runtimeSource = fs.readFileSync(path.join(root, "src/stores/sessionRuntime.ts"), "utf8");
   assert.ok(runtimeSource.includes("SLOT_DEFAULT_AGENT"), "sessionRuntime.send 必须按槽位强制锁定内置智能体");
 });
+
+test("较早的目录请求不得覆盖强制刷新后的缓存", async () => {
+  const resolvers = [];
+  const invoke = () => new Promise(resolve => resolvers.push(resolve));
+  const service = loadModule("src/services/agentModels.ts", { "@tauri-apps/api/core": { invoke } });
+  const old = service.fetchAgentModelCatalog("codex");
+  const fresh = service.fetchAgentModelCatalog("codex", true);
+  resolvers[1]({ ...makeCatalog("codex"), local_model: "new" });
+  await fresh;
+  resolvers[0]({ ...makeCatalog("codex"), local_model: "old" });
+  await old;
+  assert.equal((await service.fetchAgentModelCatalog("codex")).local_model, "new");
+});
+
+test("清除目录缓存后，迟到的响应不得重新填充缓存", async () => {
+  const resolvers = [];
+  const invoke = () => new Promise(resolve => resolvers.push(resolve));
+  const service = loadModule("src/services/agentModels.ts", { "@tauri-apps/api/core": { invoke } });
+  const old = service.fetchAgentModelCatalog("codex");
+  service.clearAgentModelCatalogCache("codex");
+  resolvers[0](makeCatalog("codex"));
+  await old;
+  const next = service.fetchAgentModelCatalog("codex");
+  assert.equal(resolvers.length, 2);
+  resolvers[1]({ ...makeCatalog("codex"), local_model: "new" });
+  assert.equal((await next).local_model, "new");
+});
+
+test("普通读取等待正在进行的强制刷新，不返回旧缓存", async () => {
+  const resolvers = [];
+  const invoke = () => new Promise(resolve => resolvers.push(resolve));
+  const service = loadModule("src/services/agentModels.ts", { "@tauri-apps/api/core": { invoke } });
+  const initial = service.fetchAgentModelCatalog("codex");
+  resolvers[0](makeCatalog("codex"));
+  await initial;
+  const fresh = service.fetchAgentModelCatalog("codex", true);
+  const reader = service.fetchAgentModelCatalog("codex");
+  assert.equal(resolvers.length, 2);
+  resolvers[1]({ ...makeCatalog("codex"), local_model: "new" });
+  await fresh;
+  assert.equal((await reader).local_model, "new");
+});
