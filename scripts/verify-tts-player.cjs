@@ -21,6 +21,7 @@ function fixture(options = {}) {
   const mocks = {
     '@tauri-apps/api/core': {invoke:async (cmd,args)=>{
       calls.push({cmd,args});
+      if(cmd==='tts_list_voices' && options.voices) return options.voices();
       if(cmd!=='tts_play') return null;
       const id=next++;
       if(options.play) return options.play(id,args,emit);
@@ -138,4 +139,59 @@ test('stale end events do not finish a newer chunk',async()=>{
   f.emit('tts-playback-ended',1);
   await flush();assert.equal(done,false);
   f.emit('tts-playback-ended',2);await task;
+});
+
+const voiceRow = id => ({ id, name: id, language: 'zh-CN', gender: 'Female' });
+
+test('concurrent voice catalog reads share one IPC and cache a valid result', async () => {
+  let finish;
+  const f = fixture({ voices: () => new Promise(resolve => { finish = resolve; }) });
+  const a = f.api.listEdgeVoices();
+  const b = f.api.listEdgeVoices();
+  assert.equal(f.calls.filter(c => c.cmd === 'tts_list_voices').length, 1);
+  finish([voiceRow('custom')]);
+  assert.equal((await a)[0].id, 'custom');
+  assert.equal((await b)[0].id, 'custom');
+  assert.equal((await f.api.listEdgeVoices())[0].id, 'custom');
+  assert.equal(f.calls.filter(c => c.cmd === 'tts_list_voices').length, 1);
+});
+
+test('offline or empty voice list uses temporary fallback and retries next time', async () => {
+  let call = 0;
+  const f = fixture({ voices: async () => {
+    switch (++call) {
+      case 1: throw Error('offline');
+      case 2: return [];
+      case 3: return null;
+      case 4: return [{ id: 'broken' }];
+      default: return [voiceRow('recovered')];
+    }
+  } });
+  for (let i = 0; i < 4; i++) assert.equal((await f.api.listEdgeVoices())[0].id, 'zh-CN-XiaoxiaoNeural');
+  assert.equal((await f.api.listEdgeVoices())[0].id, 'recovered');
+  assert.equal(call, 5);
+});
+
+test('clearing catalog cache prevents an earlier in-flight response overwriting the new list', async () => {
+  const complete = [];
+  const f = fixture({ voices: () => new Promise(resolve => complete.push(resolve)) });
+  const old = f.api.listEdgeVoices();
+  f.api.clearVoicesCache();
+  const fresh = f.api.listEdgeVoices();
+  complete[1]([voiceRow('new')]);
+  await fresh;
+  complete[0]([voiceRow('old')]);
+  await old;
+  assert.equal((await f.api.listEdgeVoices())[0].id, 'new');
+});
+
+test('settings windows never persist a replacement voice just because a catalog is missing it', () => {
+  for (const component of ['Settings.vue', 'Dashboard.vue']) {
+    const text = fs.readFileSync(path.join(root, 'src/components', component), 'utf8');
+    const script = text.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
+    const parsed = ts.createSourceFile(component + '.ts', script, ts.ScriptTarget.Latest, true);
+    const loader = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'loadVoiceSettings').getText(parsed);
+    assert.doesNotMatch(loader, /updateTtsSettings\(/, component);
+    assert.match(text, /当前保存：\{\{ ttsSettings.voice \}\}/, component);
+  }
 });

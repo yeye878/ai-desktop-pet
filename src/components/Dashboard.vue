@@ -1453,10 +1453,7 @@ async function loadVoiceSettings() {
 
   try { edgeVoices.value = await listEdgeVoices(); } catch {}
 
-  if (ttsSettings.value.engine === "edge" && edgeVoices.value.length > 0) {
-    const hasSavedVoice = edgeVoices.value.some((v) => v.id === ttsSettings.value.voice);
-    if (!hasSavedVoice) await updateTtsSettings({ voice: edgeVoices.value[0].id });
-  }
+  // 人声目录可能只是离线兜底，不能自动覆盖用户保存的声音。
 }
 
 async function loadComputerUseSettings() {
@@ -5574,6 +5571,9 @@ ttsPlayer.dispose();
                     @change="updateTtsSettings({ voice: ($event.target as HTMLSelectElement).value })"
                     :disabled="filteredEdgeVoices.length === 0"
                   >
+                    <option v-if="ttsSettings.voice && !filteredEdgeVoices.some(v => v.id === ttsSettings.voice)" :value="ttsSettings.voice">
+                      当前保存：{{ ttsSettings.voice }}
+                    </option>
                     <option v-for="v in filteredEdgeVoices" :key="v.id" :value="v.id">
                       {{ v.name }} · {{ v.language }} · {{ v.gender === 'Female' ? '女' : '男' }}
                     </option>

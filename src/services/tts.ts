@@ -67,6 +67,7 @@ const FALLBACK_EDGE_VOICES: TtsVoice[] = [
 ];
 const MAX_EDGE_CHUNK_BYTES = 3_600;
 let voicesCache: TtsVoice[] | null = null;
+let voicesRequest: Promise<TtsVoice[]> | null = null;
 
 export function splitTextForEdgeTts(text: string): string[] {
   const chunks: string[] = [];
@@ -87,14 +88,24 @@ export function splitTextForEdgeTts(text: string): string[] {
   return chunks;
 }
 
-export async function listEdgeVoices(): Promise<TtsVoice[]> {
-  if (voicesCache) return voicesCache;
-  try {
-    voicesCache = await invoke<TtsVoice[]>("tts_list_voices");
-  } catch {
-    voicesCache = FALLBACK_EDGE_VOICES;
-  }
-  return voicesCache;
+export function listEdgeVoices(): Promise<TtsVoice[]> {
+  if (voicesCache) return Promise.resolve(voicesCache);
+  if (voicesRequest) return voicesRequest;
+  const request = invoke<TtsVoice[]>("tts_list_voices").then((response) => {
+    const voices = Array.isArray(response) ? response.filter((voice) =>
+      voice && typeof voice.id === "string" && !!voice.id &&
+      typeof voice.name === "string" && typeof voice.language === "string" &&
+      typeof voice.gender === "string"
+    ) : [];
+    // 离线、空列表或异常数据只使用临时兜底，下次打开设置仍可重新获取。
+    if (!voices.length) return FALLBACK_EDGE_VOICES;
+    if (voicesRequest === request) voicesCache = voices;
+    return voices;
+  }).catch(() => FALLBACK_EDGE_VOICES).finally(() => {
+    if (voicesRequest === request) voicesRequest = null;
+  });
+  voicesRequest = request;
+  return request;
 }
 
 /** 拉取后端累计的 TTS 缓存命中率指标，便于诊断 / 显示给用户。 */
@@ -104,6 +115,7 @@ export async function getTtsCacheStats(): Promise<TtsCacheStats> {
 
 export function clearVoicesCache() {
   voicesCache = null;
+  voicesRequest = null;
 }
 
 export class TtsPlayer {
