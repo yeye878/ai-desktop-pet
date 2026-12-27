@@ -2,10 +2,10 @@
 import { onMounted, onUnmounted, ref, watch, type Component } from "vue";
 import type { AppWindowLabel } from "./services/windowView";
 import { invoke } from "@tauri-apps/api/core";
-import { LogicalPosition, LogicalSize } from "@tauri-apps/api/dpi";
+import { LogicalSize, PhysicalPosition, PhysicalSize } from "@tauri-apps/api/dpi";
 import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { cursorPosition, getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
+import { cursorPosition, getCurrentWindow, monitorFromPoint, UserAttentionType } from "@tauri-apps/api/window";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { register, unregister } from "@tauri-apps/plugin-global-shortcut";
 import { resolveSkinId, usePetStore } from "./stores/pet";
@@ -20,6 +20,7 @@ import {
 } from "./services/customPixelPetAssets";
 import { isPetCanvasPoint } from "./services/petHitTest";
 import { createCoalescedTask } from "./services/coalescedTask";
+import { clampPanel, monitorWorkArea, panelBesidePet, safeScale, type Point, type Rect } from "./services/windowGeometry";
 import { PET_CHARACTER_SETTING_KEY, resolvePetCharacterId } from "./services/petCharacters";
 import { subscribePendingInteraction, type AskUserPayload } from "./services/pendingInteractions";
 
@@ -35,6 +36,7 @@ type ToolConfirmPayload = {
 };
 
 const PET_W = 120;
+const PET_H = 140;
 const PANEL_GAP = 8;
 const PANEL_SPECS: Record<PanelLabel, { width: number; height: number; title: string }> = {
   chat: { width: 340, height: 400, title: "AI Desktop Pet Chat" },
@@ -86,40 +88,67 @@ async function getPetWindow(): Promise<WindowHandle | null> {
   return await WebviewWindow.getByLabel("pet");
 }
 
-async function getLogicalOuterPosition(win: WindowHandle) {
-  const [pos, scale] = await Promise.all([
-    win.outerPosition(),
-    win.scaleFactor().catch(() => window.devicePixelRatio || 1),
-  ]);
-  return { x: pos.x / scale, y: pos.y / scale };
-}
+type PanelPlacement = { point: Point; scale: number };
+type PetAnchor = { rect: Rect; scale: number; area?: Rect };
 
-async function getPetAnchor() {
+async function getPetAnchor(): Promise<PetAnchor> {
   const petWindow = await getPetWindow();
-  if (!petWindow) return { x: 200, y: 200 };
-  return getLogicalOuterPosition(petWindow);
+  if (!petWindow) return { rect: { x: 200, y: 200, width: PET_W, height: PET_H }, scale: 1 };
+  const [pos, rawScale] = await Promise.all([
+    petWindow.outerPosition(),
+    petWindow.scaleFactor().catch(() => window.devicePixelRatio || 1),
+  ]);
+  const scale = safeScale(rawScale);
+  const rect = { x: pos.x, y: pos.y, width: PET_W * scale, height: PET_H * scale };
+  const monitor = await monitorFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2).catch(() => null);
+  return { rect, scale: safeScale(monitor?.scaleFactor ?? scale), area: monitorWorkArea(monitor) };
 }
 
-async function getCursorAnchor() {
-  const [cursor, scale] = await Promise.all([
+function placementBesidePet(label: "chat" | "settings", pet: PetAnchor): PanelPlacement {
+  const spec = PANEL_SPECS[label];
+  const size = { width: spec.width * pet.scale, height: spec.height * pet.scale };
+  return { point: panelBesidePet(pet.rect, size, PANEL_GAP * pet.scale, pet.area), scale: pet.scale };
+}
+
+async function getCursorPlacement(label: PanelLabel): Promise<PanelPlacement> {
+  const [cursor, rawScale] = await Promise.all([
     cursorPosition(),
     currentWindow.scaleFactor().catch(() => window.devicePixelRatio || 1),
   ]);
-  return { x: cursor.x / scale, y: cursor.y / scale };
+  const monitor = await monitorFromPoint(cursor.x, cursor.y).catch(() => null);
+  const scale = safeScale(monitor?.scaleFactor ?? rawScale);
+  const spec = PANEL_SPECS[label];
+  return { point: clampPanel(cursor, { width: spec.width * scale, height: spec.height * scale }, monitorWorkArea(monitor)), scale };
 }
 
-async function openPanel(label: PanelLabel, x: number, y: number) {
+function positionPanel(win: WebviewWindow, label: PanelLabel, placement: PanelPlacement) {
   const spec = PANEL_SPECS[label];
-  const position = new LogicalPosition(Math.round(x), Math.round(y));
-  const size = new LogicalSize(spec.width, spec.height);
+  return win.setPosition(new PhysicalPosition(placement.point.x, placement.point.y)).then(() =>
+    win.setSize(new PhysicalSize(Math.round(spec.width * placement.scale), Math.round(spec.height * placement.scale))));
+}
+
+function initialPanelPosition(placement: PanelPlacement) {
+  return { x: Math.round(placement.point.x / placement.scale), y: Math.round(placement.point.y / placement.scale) };
+}
+
+function correctNewPanelPosition(win: WebviewWindow, label: PanelLabel, placement: PanelPlacement) {
+  // New window options use logical coordinates; correct the final position in
+  // physical pixels after creation, particularly for mixed-DPI displays.
+  void win.once("tauri://created", () => {
+    void positionPanel(win, label, placement).catch(() => {});
+  }).catch(() => {});
+}
+
+async function openPanel(label: PanelLabel, placement?: PanelPlacement) {
+  const spec = PANEL_SPECS[label];
   const existing = await WebviewWindow.getByLabel(label);
   if (existing) {
-    await existing.setSize(size);
-    if (label === "voice") {
+    if (label === "voice" || !placement) {
+      await existing.setSize(new LogicalSize(spec.width, spec.height));
       await existing.setIgnoreCursorEvents(false).catch(() => {});
       await existing.center();
     } else {
-      await existing.setPosition(position);
+      await positionPanel(existing, label, placement);
     }
     await existing.setAlwaysOnTop(true);
     await existing.show();
@@ -127,9 +156,9 @@ async function openPanel(label: PanelLabel, x: number, y: number) {
     return existing;
   }
 
-  return new WebviewWindow(label, {
+  const created = new WebviewWindow(label, {
     url: panelUrl(label),
-    ...(label === "voice" ? { center: true } : { x: position.x, y: position.y }),
+    ...(placement ? initialPanelPosition(placement) : { center: true }),
     width: spec.width,
     height: spec.height,
     title: spec.title,
@@ -142,6 +171,8 @@ async function openPanel(label: PanelLabel, x: number, y: number) {
     focus: true,
     parent: "pet",
   });
+  if (placement) correctNewPanelPosition(created, label, placement);
+  return created;
 }
 
 async function closePanel(label: PanelLabel) {
@@ -161,27 +192,24 @@ async function toggleChat() {
   }
 
   const pet = await getPetAnchor();
-  await openPanel("chat", pet.x + PET_W + PANEL_GAP, pet.y);
+  await openPanel("chat", placementBesidePet("chat", pet));
 }
 
 async function openContextMenu(e: MouseEvent) {
   e.preventDefault();
   e.stopPropagation();
 
-  const cursor = await getCursorAnchor();
-  await openPanel("context-menu", cursor.x, cursor.y);
+  await openPanel("context-menu", await getCursorPlacement("context-menu"));
 }
 
 async function openSettingsPanel(tab = "appearance") {
   const pet = await getPetAnchor();
   const spec = PANEL_SPECS["settings"];
-  const position = new LogicalPosition(Math.round(pet.x + PET_W + PANEL_GAP), Math.round(pet.y));
-  const size = new LogicalSize(spec.width, spec.height);
+  const placement = placementBesidePet("settings", pet);
 
   const existing = await WebviewWindow.getByLabel("settings");
   if (existing) {
-    await existing.setSize(size);
-    await existing.setPosition(position);
+    await positionPanel(existing, "settings", placement);
     await existing.setAlwaysOnTop(true);
     await existing.show();
     await existing.setFocus();
@@ -193,10 +221,9 @@ async function openSettingsPanel(tab = "appearance") {
   const baseUrl = window.location.href.split("#")[0].split("?")[0];
   const url = `${baseUrl}?window=settings&tab=${tab}`;
 
-  new WebviewWindow("settings", {
+  const created = new WebviewWindow("settings", {
     url,
-    x: position.x,
-    y: position.y,
+    ...initialPanelPosition(placement),
     width: spec.width,
     height: spec.height,
     title: spec.title,
@@ -209,12 +236,13 @@ async function openSettingsPanel(tab = "appearance") {
     focus: true,
     parent: "pet",
   });
+  correctNewPanelPosition(created, "settings", placement);
 
   await closePanel("context-menu");
 }
 
 async function openVoicePanel() {
-  const voicePanel = await openPanel("voice", 0, 0);
+  const voicePanel = await openPanel("voice");
   await closePanel("context-menu");
   window.setTimeout(() => {
     void voicePanel.emit("voice-start-listening").catch(() => {});
@@ -320,11 +348,12 @@ async function repositionOpenPanels() {
     WebviewWindow.getByLabel("settings"),
   ]);
 
-  const panelPosition = new LogicalPosition(pet.x + PET_W + PANEL_GAP, pet.y);
-  await Promise.all([
-    chat?.setPosition(panelPosition),
-    settings?.setPosition(panelPosition),
-  ]);
+  const move = (win: WebviewWindow | null, label: "chat" | "settings") => {
+    if (!win) return;
+    const { point } = placementBesidePet(label, pet);
+    return win.setPosition(new PhysicalPosition(point.x, point.y));
+  };
+  await Promise.all([move(chat, "chat"), move(settings, "settings")]);
 }
 
 async function hydrateAppearance() {
@@ -479,7 +508,7 @@ async function openPetWindow() {
   new WebviewWindow("pet", {
     url,
     width: 120,
-    height: 140,
+    height: PET_H,
     transparent: true,
     decorations: false,
     alwaysOnTop: true,

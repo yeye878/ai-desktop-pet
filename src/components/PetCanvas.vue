@@ -3,7 +3,7 @@ import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import { usePetStore, resolveSkinId, type Theme, type PetState } from "../stores/pet";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow, currentMonitor } from "@tauri-apps/api/window";
-import { LogicalPosition } from "@tauri-apps/api/dpi";
+import { LogicalPosition, PhysicalPosition } from "@tauri-apps/api/dpi";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import {
   DAIMAO_BATIAO_STILLS,
@@ -17,6 +17,7 @@ import { isPetCanvasPoint } from "../services/petHitTest";
 import { createCoalescedTask } from "../services/coalescedTask";
 import { clearNearWhiteEdges } from "../services/petVideoPixels";
 import { createFramePacer } from "../services/framePacer";
+import { centerWindow, monitorWorkArea } from "../services/windowGeometry";
 
 const emit = defineEmits<{
   click: [];
@@ -1901,14 +1902,11 @@ function onContextMenu(e: MouseEvent) {
 async function resetPosition() {
   try {
     const win = getCurrentWindow();
-    const scale = window.devicePixelRatio || 1;
-    const monitor = await currentMonitor();
-    if (monitor) {
-      const mw = monitor.size.width / scale;
-      const mh = monitor.size.height / scale;
-      const ww = (await win.outerSize()).width / scale;
-      const wh = (await win.outerSize()).height / scale;
-      await win.setPosition(new LogicalPosition(mw / 2 - ww / 2, mh / 2 - wh / 2));
+    const [monitor, size] = await Promise.all([currentMonitor(), win.outerSize()]);
+    const area = monitorWorkArea(monitor);
+    if (area) {
+      const point = centerWindow(size, area);
+      await win.setPosition(new PhysicalPosition(point.x, point.y));
     }
   } catch {}
 }
