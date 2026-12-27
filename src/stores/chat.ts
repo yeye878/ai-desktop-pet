@@ -87,6 +87,7 @@ export const useChatStore = defineStore("chat", () => {
   const collaboration = ref<CollaborationState | null>(null);
   const completedTurns = new Set<string>();
   let nextId = 1;
+  let messageSessionId = "";
 
   function addMessage(
     role: "user" | "assistant" | "system",
@@ -107,6 +108,7 @@ export const useChatStore = defineStore("chat", () => {
       quote,
       agent,
       timestamp: Date.now(),
+      session_id: messageSessionId || undefined,
     };
     messages.value.push(message);
     return messages.value[messages.value.length - 1];
@@ -116,16 +118,18 @@ export const useChatStore = defineStore("chat", () => {
     return addMessage("system", content);
   }
 
-  function setMessages(items: MessageDraft[]) {
+  function setMessages(items: MessageDraft[], sessionId = "") {
+    messageSessionId = sessionId || items[0]?.session_id || "";
     nextId = 1;
     messages.value = items.map((item) => {
       const timestamp = item.timestamp < 1e12 ? item.timestamp * 1000 : item.timestamp;
-      const message = { id: nextId++, ...item, timestamp };
+      const message = { id: nextId++, ...item, timestamp, session_id: item.session_id || messageSessionId || undefined };
       return item.role === "assistant" ? { ...message, ...restoreActivityPresentation(presentationStorage, message) } : message;
     });
   }
 
   function clearMessages() {
+    messageSessionId = "";
     messages.value = [];
     nextId = 1;
     collaboration.value = null;

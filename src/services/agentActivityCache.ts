@@ -2,9 +2,9 @@ import type { AgentActivityItem } from "./agentActivity";
 
 const CACHE_KEY = "ai-desktop-pet.agent-activity.v1";
 const MAX_CACHE_CHARS = 1_000_000;
-type MessageIdentity = { content: string; thinking?: string; timestamp: number; agent?: { id?: string; name: string } | null };
+type MessageIdentity = { session_id?: string; content: string; thinking?: string; timestamp: number; agent?: { id?: string; name: string } | null };
 type Presentation = { activity: AgentActivityItem[]; displayContent: string };
-type CacheEntry = Presentation & { identity: string; timestamp: number };
+type CacheEntry = Presentation & { identity: string; timestamp: number; session_id?: string };
 type CacheStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
 function identity(message: MessageIdentity): string {
@@ -12,7 +12,7 @@ function identity(message: MessageIdentity): string {
 }
 function read(storage: CacheStorage): CacheEntry[] {
   const data: unknown = JSON.parse(storage.getItem(CACHE_KEY) || "[]");
-  return Array.isArray(data) ? data.filter((item) => item && typeof item.identity === "string" && typeof item.timestamp === "number" && typeof item.displayContent === "string" && Array.isArray(item.activity) && item.activity.every(validActivity)) : [];
+  return Array.isArray(data) ? data.filter((item) => item && typeof item.identity === "string" && Number.isFinite(item.timestamp) && (item.session_id === undefined || typeof item.session_id === "string") && typeof item.displayContent === "string" && Array.isArray(item.activity) && item.activity.every(validActivity)) : [];
 }
 function optionalString(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
@@ -43,8 +43,10 @@ export function saveActivityPresentation(storage: CacheStorage | undefined, mess
   if (!storage || !message.activity.length) return;
   try {
     const key = identity(message);
-    const entries = read(storage).filter((entry) => entry.identity !== key || Math.abs(entry.timestamp - message.timestamp) > 3000);
-    entries.push({ identity: key, timestamp: message.timestamp, activity: message.activity, displayContent: message.displayContent });
+    const sessionId = message.session_id || "";
+    const entries = read(storage).filter((entry) =>
+      (entry.session_id || "") !== sessionId || entry.identity !== key || Math.abs(entry.timestamp - message.timestamp) > 3000);
+    entries.push({ identity: key, timestamp: message.timestamp, session_id: sessionId, activity: message.activity, displayContent: message.displayContent });
     while (entries.length > 100) entries.shift();
     let serialized = JSON.stringify(entries);
     while (serialized.length > MAX_CACHE_CHARS && entries.length) {
@@ -58,7 +60,10 @@ export function restoreActivityPresentation(storage: CacheStorage | undefined, m
   if (!storage) return;
   try {
     const key = identity(message);
-    const entry = read(storage).reverse().find((item) => item.identity === key && Math.abs(item.timestamp - message.timestamp) <= 3000);
+    // Never attach an unscoped legacy trace to a known session, or vice versa.
+    const sessionId = message.session_id || "";
+    const entry = read(storage).reverse().find((item) =>
+      (item.session_id || "") === sessionId && item.identity === key && Math.abs(item.timestamp - message.timestamp) <= 3000);
     return entry ? { activity: entry.activity, displayContent: entry.displayContent } : undefined;
   } catch { return; }
 }

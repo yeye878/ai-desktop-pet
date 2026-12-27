@@ -2360,6 +2360,7 @@ function settleBackgroundMainTurn(
   if (turn && turn.activity.items.length) {
     const presentation = turn.activity.finish(content, options.reason ?? "completed");
     saveActivityPresentation(agentPresentationStorage, {
+      session_id: sessionId,
       content,
       thinking: options.thinking,
       timestamp: Date.now(),
@@ -3006,13 +3007,13 @@ function refreshChatState(): Promise<void> {
   if (refreshChatStatePromise && refreshChatStateSession === sessionId) return refreshChatStatePromise;
   const token = ++refreshChatStateToken;
   refreshChatStateSession = sessionId;
-  const promise = doRefreshChatState().finally(() => {
+  const promise = doRefreshChatState(token).finally(() => {
     if (refreshChatStateToken === token) refreshChatStatePromise = null;
   });
   refreshChatStatePromise = promise;
   return promise;
 }
-async function doRefreshChatState() {
+async function doRefreshChatState(token: number) {
   const sessionId = sessions.activeMainId;
   try {
     const [history, active] = await Promise.all([
@@ -3020,10 +3021,10 @@ async function doRefreshChatState() {
       invoke<{ thinking?: string; session_id?: string } | null>("get_active_chat", sessionId ? { sessionId } : {}),
     ]);
     // 请求期间用户又切了主会话：丢弃旧响应。
-    if (sessionId && sessions.activeMainId && sessions.activeMainId !== sessionId) return;
+    if (token !== refreshChatStateToken || sessionId !== sessions.activeMainId) return;
     if (sessionId) await sessionRuntime.load(sessionId);
-    if (sessionId && sessionId !== sessions.activeMainId) return;
-    chat.setMessages(Array.isArray(history) ? history.map(historyToMessageDraft) : []);
+    if (token !== refreshChatStateToken || sessionId !== sessions.activeMainId) return;
+    chat.setMessages(Array.isArray(history) ? history.map(historyToMessageDraft) : [], sessionId);
     loadedMainSessionId.value = sessions.activeMainId || sessionId;
     const cachedTurn = sessionId ? mainTurns[sessionId] : undefined;
     if (cachedTurn?.loading) {
@@ -3793,6 +3794,7 @@ onMounted(async () => {
         }
       } else if (orchActivity.length) {
         saveActivityPresentation(agentPresentationStorage, {
+          session_id: route.sessionId,
           content: payload.content,
           thinking: payload.thinking || undefined,
           timestamp: Date.now(),
@@ -3820,6 +3822,7 @@ onMounted(async () => {
       added.activity = orchActivity;
       added.displayContent = payload.content;
       saveActivityPresentation(agentPresentationStorage, {
+        session_id: payload.session_id || sessions.activeMainId,
         content: added.content,
         thinking: added.thinking,
         timestamp: added.timestamp,

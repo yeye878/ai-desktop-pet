@@ -166,3 +166,25 @@ test('corrupt presentation cache safely falls back without changing conversation
     assert.equal(cache.restoreActivityPresentation({ getItem: () => raw }, message), undefined);
   }
 });
+
+test('presentation cache isolates identical responses from concurrent sessions', () => {
+  const map = new Map();
+  const storage = { getItem: key => map.get(key), setItem: (key, value) => map.set(key, value), removeItem: key => map.delete(key) };
+  const message = { content: '完成', thinking: '', timestamp: 123000, agent: { id: 'a', name: '助手' },
+    session_id: 'A', displayContent: '完成', activity: [{ kind: 'tool', tool: tool('completed', { output: 'A output' }) }] };
+  cache.saveActivityPresentation(storage, message);
+  assert.equal(cache.restoreActivityPresentation(storage, { ...message, session_id: 'B' }), undefined);
+  cache.saveActivityPresentation(storage, { ...message, session_id: 'B', activity: [{ kind: 'tool', tool: tool('completed', { output: 'B output' }) }] });
+  assert.equal(cache.restoreActivityPresentation(storage, message).activity[0].tool.output, 'A output');
+  assert.equal(cache.restoreActivityPresentation(storage, { ...message, session_id: 'B' }).activity[0].tool.output, 'B output');
+  assert.equal(cache.restoreActivityPresentation(storage, { ...message, session_id: undefined }), undefined);
+});
+
+test('presentation cache never uses a legacy unscoped entry for a known session', () => {
+  const message = { content: '旧', timestamp: 100000, displayContent: '旧', activity: [{ kind: 'thinking', text: '旧记录' }] };
+  const map = new Map();
+  const storage = { getItem: key => map.get(key), setItem: (key, value) => map.set(key, value), removeItem: key => map.delete(key) };
+  cache.saveActivityPresentation(storage, message);
+  assert.ok(cache.restoreActivityPresentation(storage, message));
+  assert.equal(cache.restoreActivityPresentation(storage, { ...message, session_id: 'A' }), undefined);
+});

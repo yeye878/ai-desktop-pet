@@ -535,6 +535,7 @@ onMounted(async () => {
       added.displayContent = payload.content;
       try {
         saveActivityPresentation(globalThis.localStorage, {
+          session_id: payload.session_id || sessions.activeMainId,
           content: added.content,
           thinking: added.thinking,
           timestamp: added.timestamp,
@@ -597,6 +598,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  historyRefreshVersion++;
   clearLoadingTimeout();
   unlistenToolEvent?.();
   stopCollaboration?.();
@@ -1015,10 +1017,13 @@ function scheduleHistoryRefresh(delay = 140) {
 }
 
 function sessionMessageKey(message: Message): string {
-  return [message.role, message.content, message.thinking || "", message.agent?.id || message.agent?.name || ""].join("\u0000");
+  return [message.session_id || "", message.role, message.content, message.thinking || "", message.agent?.id || message.agent?.name || ""].join("\u0000");
 }
 
+let historyRefreshVersion = 0;
+
 async function refreshChatState() {
+  const version = ++historyRefreshVersion;
   if (!sessions.activeMainId) {
     try {
       await sessions.load();
@@ -1026,6 +1031,7 @@ async function refreshChatState() {
       console.error("加载会话列表失败", error);
     }
   }
+  if (version !== historyRefreshVersion) return;
   const sessionId = sessions.activeMainId;
   const historyArgs = sessionId ? { sessionId } : {};
   const [history, active] = await Promise.all([
@@ -1033,17 +1039,31 @@ async function refreshChatState() {
     invoke<ActiveChat | null>("get_active_chat", historyArgs),
   ]);
 
+  if (version !== historyRefreshVersion || sessionId !== sessions.activeMainId) return;
+
   // 会话列表刷新会重建消息数组；把仍在内存里的工具轨迹/展示片段按内容合并回去，
   // 避免刚结束的回合因为一次 reload 丢掉思考与工具过程（数据库不存这些展示数据）。
-  const previousMessages = new Map<string, Message>();
-  for (const message of chat.messages) previousMessages.set(sessionMessageKey(message), message);
+  const previousMessages = new Map<string, Message[]>();
+  for (const message of chat.messages) {
+    if ((message.session_id || "") !== (sessionId || "")) continue;
+    const key = sessionMessageKey(message);
+    const group = previousMessages.get(key) ?? [];
+    group.push(message);
+    previousMessages.set(key, group);
+  }
 
-  chat.setMessages(history.map(normalizeChatHistoryItem));
+  chat.setMessages(history.map(normalizeChatHistoryItem), sessionId);
 
   for (const message of chat.messages) {
     if (message.activity?.length) continue;
-    const previous = previousMessages.get(sessionMessageKey(message));
-    if (!previous) continue;
+    const candidates = previousMessages.get(sessionMessageKey(message)) ?? [];
+    // 同一句回复可以多次出现；只复用时间相近的一条，且最多使用一次。
+    const index = candidates.reduce((best, candidate, i) => {
+      const delta = Math.abs(candidate.timestamp - message.timestamp);
+      return delta <= 3000 && (best < 0 || delta < Math.abs(candidates[best].timestamp - message.timestamp)) ? i : best;
+    }, -1);
+    if (index < 0) continue;
+    const [previous] = candidates.splice(index, 1);
     if (previous.activity?.length) message.activity = previous.activity;
     if (previous.toolEvents?.length) message.toolEvents = previous.toolEvents;
     if (previous.displayContent) message.displayContent = previous.displayContent;

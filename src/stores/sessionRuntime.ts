@@ -395,6 +395,7 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
         message.activity = orchActivity;
         message.displayContent = payload.content;
         saveActivityPresentation(presentationStorage, {
+          session_id: runtime.sessionId,
           content: message.content,
           thinking: message.thinking,
           timestamp: message.timestamp,

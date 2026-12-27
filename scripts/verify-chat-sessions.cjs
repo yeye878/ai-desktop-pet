@@ -766,3 +766,67 @@ test("会话列表与主会话回退都兼容混合秒/毫秒时间戳", async (
   assert.equal(store.activeMain().id, "new-sec");
   assert.deepEqual(plain(store.bySlot("main").map(s => s.id)), ["new-sec", "old-ms"]);
 });
+
+function loadFloatingRefresh(context) {
+  const vue = fs.readFileSync(path.join(root, "src/components/ChatBubble.vue"), "utf8");
+  const script = vue.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
+  const source = ts.createSourceFile("ChatBubble.ts", script, ts.ScriptTarget.Latest, true);
+  const declarations = ["sessionMessageKey", "refreshChatState"].map(name => {
+    const node = source.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === name);
+    assert.ok(node);
+    return node.getText(source);
+  });
+  return evaluate("let historyRefreshVersion = 0;\n" + declarations.join("\n") + "\nexports.run = refreshChatState;", context).run;
+}
+function floatingContext() {
+  const chat = {
+    messages: [], isLoading: false,
+    setMessages(items, sessionId) { this.messages = items.map(item => ({ ...item, session_id: sessionId })); },
+    activity: { reset() {} },
+  };
+  return {
+    chat, sessions: { activeMainId: "A" },
+    normalizeChatHistoryItem: item => item,
+    thinkingContent: { value: "" }, isThinkingCollapsed: { value: false },
+    scrollToBottomAfterRender: async () => {},
+  };
+}
+
+test("浮窗快速切换会话时，迟到的历史不覆盖当前会话", async () => {
+  const context = floatingContext();
+  const resolveHistory = {};
+  const refresh = loadFloatingRefresh({
+    ...context,
+    invoke: (command, args) => command === "get_chat_history"
+      ? new Promise(resolve => { resolveHistory[args.sessionId] = resolve; })
+      : Promise.resolve(null),
+  });
+  const a = refresh();
+  context.sessions.activeMainId = "B";
+  const b = refresh();
+  resolveHistory.B([{ role: "assistant", content: "B", timestamp: 10000 }]);
+  await b;
+  resolveHistory.A([{ role: "assistant", content: "A", timestamp: 10000 }]);
+  await a;
+  assert.equal(context.chat.messages[0].content, "B");
+  assert.equal(context.chat.messages[0].session_id, "B");
+});
+
+test("浮窗刷新仅按同会话及接近时间复用轨迹，重复正文不互相覆盖", async () => {
+  const context = floatingContext();
+  context.chat.messages = [
+    { role: "assistant", content: "完成", timestamp: 10001, session_id: "A", activity: [{ kind: "thinking", text: "first" }] },
+    { role: "assistant", content: "完成", timestamp: 20001, session_id: "A", activity: [{ kind: "thinking", text: "second" }] },
+    { role: "assistant", content: "完成", timestamp: 30001, session_id: "B", activity: [{ kind: "thinking", text: "other" }] },
+  ];
+  const refresh = loadFloatingRefresh({
+    ...context,
+    invoke: async command => command === "get_chat_history" ? [10000, 20000, 30000].map(timestamp => ({
+      role: "assistant", content: "完成", timestamp,
+    })) : null,
+  });
+  await refresh();
+  assert.equal(context.chat.messages[0].activity[0].text, "first");
+  assert.equal(context.chat.messages[1].activity[0].text, "second");
+  assert.equal(context.chat.messages[2].activity, undefined);
+});
