@@ -47,7 +47,7 @@ function loadModule(file) {
   fs.mkdirSync(path.dirname(cacheRoot), { recursive: true });
   fs.writeFileSync(path.join(cacheRoot, "..", "package.json"), JSON.stringify({ type: "commonjs" }));
   // 依赖模块也要一起重新编译，否则 require("./math") 会命中上一次的旧产物
-  for (const dependency of ["src/services/math.ts"]) compileModule(dependency);
+  for (const dependency of ["src/services/math.ts", "src/services/quoteParser.ts", "src/services/markdownCode.ts"]) if (fs.existsSync(path.join(projectRoot, dependency))) compileModule(dependency);
   return require(compileModule(file));
 }
 
@@ -306,6 +306,37 @@ it("引用截断保持合法 UTF-16，不把 emoji 切成半个字符", () => {
   const output = truncateQuoteContent(text);
   assert.equal(output, "a".repeat(1999) + "\n…（原文过长已截断）");
   assert.equal(truncateQuoteContent("a".repeat(1998) + "😀" + "b"), "a".repeat(1998) + "😀\n…（原文过长已截断）");
+});
+
+it("代码围栏中的引用标记保持原样，真正引用段仍正常分段", () => {
+  const fence = TICK.repeat(3);
+  const source = [fence+"txt", "[QUOTE]这是示例[/QUOTE]", fence, "", "[QUOTE]真正引用[/QUOTE]", "正文"].join("\n");
+  const segments = renderMessageSegments(source);
+  assert.equal(segments.length, 3);
+  assert.equal(segments[0].type, "text");
+  assert.ok(segments[0].html.includes("<code>[QUOTE]这是示例[/QUOTE]</code>"), segments[0].html);
+  assert.equal(segments[1].type, "quote");
+  assert.ok(segments[1].html.includes("真正引用"));
+});
+
+it("行内代码、转义标记和多反引号代码不会被解析成引用块", () => {
+  const inline = TICK+"[QUOTE]literal[/QUOTE]"+TICK;
+  const multi = TICK.repeat(2)+"a"+TICK+"[QUOTE]b[/QUOTE]"+TICK.repeat(2);
+  const text = inline+" "+multi+" "+B+"[QUOTE]escaped"+B+"[/QUOTE]";
+  const segments = renderMessageSegments(text);
+  assert.equal(segments.length, 1);
+  assert.equal(segments[0].type, "text");
+  assert.ok(segments[0].html.includes("<code>[QUOTE]literal[/QUOTE]</code>"), segments[0].html);
+  assert.ok(segments[0].html.includes("<code>a`[QUOTE]b[/QUOTE]</code>"), segments[0].html);
+  assert.ok(segments[0].html.includes("[QUOTE]escaped[/QUOTE]"), segments[0].html);
+});
+
+it("复制和语音文本剥离真实引用标记时不破坏代码内容", () => {
+  const { stripQuoteMarkers, parseQuoteSegments } = loadModule("src/services/quoteParser.ts");
+  const sample = TICK+"[QUOTE]code[/QUOTE]"+TICK+" [QUOTE]引用[/QUOTE]";
+  assert.equal(stripQuoteMarkers(sample), TICK+"[QUOTE]code[/QUOTE]"+TICK+" 引用");
+  assert.equal(parseQuoteSegments("前文[QUOTE]尚未闭合", true).at(-1).type, "quote");
+  assert.equal(parseQuoteSegments("前文[QUOTE]尚未闭合", false).at(-1).content, "前文尚未闭合");
 });
 
 // ===== 直接运行入口 =====

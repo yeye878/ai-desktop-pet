@@ -17,6 +17,8 @@
  */
 
 import { extractMathTokens, restoreMathTokens, type MathToken } from "./math";
+import { parseQuoteSegments } from "./quoteParser";
+import { openingCodeFence, isClosingFence, inlineCodeSpans } from "./markdownCode";
 
 /** 生成 HTML 时，命中占位符要输出的标签与高亮类名 */
 export interface MentionTag {
@@ -83,11 +85,6 @@ const ORDERED_MARKER = /^(\d{1,9})[.)]\s+(.*)$/;
 const UNORDERED_MARKER = /^([-+*])\s+(.*)$/;
 const TABLE_DIVIDER = /^\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?$/;
 const HR_PATTERN = /^(?:-{3,}|\*{3,}|_{3,})(?:\s+(?:-{3,}|\*{3,}|_{3,}))*$/;
-const FENCE_PATTERN = /^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)\s*$/;
-function isClosingFence(line: string, opener: string): boolean {
-  const match = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
-  return !!match && match[1][0] === opener[0] && match[1].length >= opener.length;
-}
 const CACHE_LIMIT = 200;
 /** 单条缓存正文的长度上限，超过就每次现算（长回复不值得常驻内存） */
 const CACHE_ENTRY_MAX_LENGTH = 4000;
@@ -121,7 +118,7 @@ function protectText(source: string): ProtectedText {
   const pending: string[] = [];
   let fence: string | null = null;
   for (const line of source.split("\n")) {
-    const marker = FENCE_PATTERN.exec(line);
+    const marker = openingCodeFence(line);
     if (fence === null && marker) {
       fence = marker[1];
       pending.length = 0;
@@ -141,10 +138,16 @@ function protectText(source: string): ProtectedText {
   }
   if (fence !== null) kept.push(stash(blocks, pending.join("\n")));
 
-  const withCode = kept
-    .join("\n")
-    // 行内代码整段换掉：反引号里的 * 和 _ 不再被当作 Markdown 语法
-    .replace(/`[^`\n]+`/g, (value) => stash(inlines, value));
+  const withCode = kept.map(line => {
+    let cursor = 0;
+    let result = "";
+    for (const span of inlineCodeSpans(line)) {
+      result += line.slice(cursor, span.start) + stash(inlines, span.content);
+      cursor = span.end;
+    }
+    return result + line.slice(cursor);
+  }).join("\n");
+
 
   // 公式先抽出来（此时围栏代码还是占位符，块内的 $ 和反斜杠不会被误判）
   const math = extractMathTokens(withCode);
@@ -163,7 +166,7 @@ function protectText(source: string): ProtectedText {
         .map((part, index) => {
           if (index % 2 === 0) return part;
           // 行内代码在这里才变成 <code>，块级解析阶段它只是一个不透明的占位符
-          return "<code>" + escapeHtml(inlines[Number(part)]?.slice(1, -1) ?? "") + "</code>";
+          return "<code>" + escapeHtml(inlines[Number(part)] ?? "") + "</code>";
         })
         .join(""),
   };
@@ -472,7 +475,7 @@ function parseBlocks(source: string): Block[] {
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
 
-    const fence = FENCE_PATTERN.exec(line);
+    const fence = openingCodeFence(line);
     if (fence) {
       flushParagraph();
       const marker = fence[1];
@@ -716,19 +719,10 @@ export function renderMessageSegments(
     if (hit && hit.source === text && hit.signature === signature) return hit.segments;
   }
 
-  const segments: MessageRenderSegment[] = [];
-  const pattern = /\[QUOTE\]([\s\S]*?)\[\/QUOTE\]/gi;
-  let last = 0;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) {
-    if (match.index > last) {
-      segments.push({ type: "text", html: renderMarkdown(text.slice(last, match.index), options) });
-    }
-    segments.push({ type: "quote", html: renderMarkdown(match[1].trim(), options) });
-    last = pattern.lastIndex;
-  }
-  const rest = text.slice(last).replace(/\[\/?QUOTE\]/gi, "");
-  if (rest) segments.push({ type: "text", html: renderMarkdown(rest, options) });
+  const segments: MessageRenderSegment[] = parseQuoteSegments(text).map(segment => ({
+    type: segment.type,
+    html: renderMarkdown(segment.type === "quote" ? segment.content.trim() : segment.content, options),
+  }));
   const visible = segments.filter((segment) => segment.html.trim().length > 0);
 
   if (key) {

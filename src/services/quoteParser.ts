@@ -12,62 +12,62 @@
  * - 非流式渲染时，未闭合的孤立 [QUOTE] 标记直接剔除，内容按普通文本处理
  */
 
+import { openingCodeFence, isClosingFence, inlineCodeSpans, isEscaped } from "./markdownCode";
+
 export interface QuoteSegment {
   type: "text" | "quote";
   content: string;
 }
 
-const QUOTE_PATTERN = /\[QUOTE\]([\s\S]*?)\[\/QUOTE\]/gi;
-const OPEN_TAG_PATTERN = /\[QUOTE\]/i;
+/** Only recognize protocol markers outside fenced/inline code and escaped examples. */
+function quoteTags(text: string): Array<{ start: number; end: number; close: boolean }> {
+  const result: Array<{ start: number; end: number; close: boolean }> = [];
+  let offset = 0;
+  let fence: string | null = null;
+  for (const line of text.split("\n")) {
+    if (fence) {
+      if (isClosingFence(line, fence)) fence = null;
+    } else {
+      const marker = openingCodeFence(line);
+      if (marker) {
+        fence = marker[1];
+      } else {
+        const spans = inlineCodeSpans(line);
+        let spanIndex = 0;
+        for (const tag of line.matchAll(/\[\/?QUOTE\]/gi)) {
+          const index = tag.index!;
+          while (spanIndex < spans.length && spans[spanIndex].end <= index) spanIndex++;
+          const span = spans[spanIndex];
+          if ((span && span.start <= index && index < span.end) || isEscaped(line, index)) continue;
+          result.push({ start: offset + index, end: offset + index + tag[0].length, close: tag[0][1] === "/" });
+        }
+      }
+    }
+    offset += line.length + 1;
+  }
+  return result;
+}
 
 export function parseQuoteSegments(text: string, streaming = false): QuoteSegment[] {
   if (!text) return [];
-
   const segments: QuoteSegment[] = [];
-  let lastIndex = 0;
+  const append = (type: QuoteSegment["type"], content: string) => {
+    if (!content) return;
+    const previous = segments[segments.length - 1];
+    if (type === "text" && previous?.type === "text") previous.content += content;
+    else segments.push({ type, content });
+  };
 
-  QUOTE_PATTERN.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = QUOTE_PATTERN.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      segments.push({ type: "text", content: text.slice(lastIndex, match.index) });
-    }
-    segments.push({ type: "quote", content: match[1] });
-    lastIndex = QUOTE_PATTERN.lastIndex;
+  let cursor = 0;
+  let inQuote = false;
+  for (const tag of quoteTags(text)) {
+    if (!tag.close && inQuote) continue; // 引用内容中的嵌套文字保持原样。
+    append(inQuote ? "quote" : "text", text.slice(cursor, tag.start));
+    cursor = tag.end;
+    inQuote = !tag.close;
   }
-
-  const rest = text.slice(lastIndex);
-  if (rest) {
-    const openTag = OPEN_TAG_PATTERN.exec(rest);
-    if (openTag) {
-      if (openTag.index > 0) {
-        segments.push({ type: "text", content: rest.slice(0, openTag.index) });
-      }
-      const unclosed = rest.slice(openTag.index + openTag[0].length);
-      if (streaming) {
-        // 流式中：标记后的内容临时按引用块渲染，等待闭合
-        segments.push({ type: "quote", content: unclosed });
-      } else {
-        // 非流式：孤立未闭合标记剔除，内容按普通文本展示
-        if (unclosed) segments.push({ type: "text", content: unclosed });
-      }
-    } else {
-      segments.push({ type: "text", content: rest });
-    }
-  }
-
-  // 合并相邻 text 段，避免渲染出多余节点
-  const merged: QuoteSegment[] = [];
-  for (const seg of segments) {
-    if (!seg.content) continue;
-    const prev = merged[merged.length - 1];
-    if (seg.type === "text" && prev?.type === "text") {
-      prev.content += seg.content;
-    } else {
-      merged.push({ ...seg });
-    }
-  }
-  return merged;
+  append(inQuote && streaming ? "quote" : "text", text.slice(cursor));
+  return segments;
 }
 
 /** 剔除 [QUOTE] 标记后的纯文本（用于复制、TTS 朗读等场景） */
