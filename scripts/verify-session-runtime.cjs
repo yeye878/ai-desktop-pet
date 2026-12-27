@@ -163,7 +163,7 @@ test('相同正文的连续回合不会被全局去重，中断记录保持原�
   const { mergeSessionHistory } = load('src/services/sessionHistory.ts');
   const message = (id, role, content) => ({ id, role, content, timestamp: id });
   const history = [message(1, 'user', '继续'), message(2, 'user', '继续'), message(3, 'assistant', '完成')];
-  const local = [message(100, 'user', '继续'), message(101, 'assistant', '已中止'), message(102, 'user', '继续'), message(103, 'assistant', '完成')];
+  const local = [message(-100, 'user', '继续'), message(-101, 'assistant', '已中止'), message(-102, 'user', '继续'), message(-103, 'assistant', '完成')];
   assert.deepEqual(plain(mergeSessionHistory(history, local).map(m => m.content)), ['继续', '已中止', '继续', '完成']);
 });
 
@@ -353,4 +353,58 @@ test('Dashboard 活跃主会话与后台主会话统一使用不回退的工具�
   assert.equal(toolEvents.value[0].status, 'completed');
   assert.equal(toolEvents.value[0].output, 'done');
   assert.match(script, /upsertToolSnapshot\(turn.toolEvents, payload\)/);
+});
+
+test('后端只返回最近历史时，相同文字的旧回合和新回合按数据库 ID 对齐', () => {
+  const { mergeSessionHistory } = load('src/services/sessionHistory.ts');
+  const base = Date.now() - 10000;
+  const make = (id, role, content, trace) => ({ id, role, content, timestamp: base + id * 1000, thinking: trace });
+  const local = [make(1, 'user', '继续'), make(2, 'assistant', '完成', '旧轨迹'),
+    make(3, 'user', '继续'), make(4, 'assistant', '完成', '新轨迹')];
+  const recentHistory = [make(3, 'user', '继续'), make(4, 'assistant', '完成')];
+  const merged = mergeSessionHistory(recentHistory, local);
+  assert.deepEqual(plain(merged.map(m => m.id)), [1, 2, 3, 4]);
+  assert.equal(merged[1].thinking, '旧轨迹');
+  assert.equal(merged[3].thinking, '新轨迹');
+});
+
+test('不重叠的历史分页仍按持久化 ID 排列，不将更早的本地消息放到末尾', () => {
+  const { mergeSessionHistory } = load('src/services/sessionHistory.ts');
+  const make = (id, content) => ({ id, role: 'assistant', content, timestamp: id });
+  const merged = mergeSessionHistory([make(100, '最近')], [make(1, '之前')]);
+  assert.deepEqual(plain(merged.map(m => m.id)), [1, 100]);
+});
+
+test('几小时前的相同回复不能吞掉新产生的本地消息', () => {
+  const { mergeSessionHistory } = load('src/services/sessionHistory.ts');
+  const now = Date.now();
+  const saved = { id: 20, role: 'assistant', content: '完成', timestamp: now - 3600_000 };
+  const live = { id: -1, role: 'assistant', content: '完成', timestamp: now, thinking: '新轨迹' };
+  const merged = mergeSessionHistory([saved], [live]);
+  assert.deepEqual(plain(merged.map(m => m.id)), [20, -1]);
+  assert.equal(merged[1].thinking, '新轨迹');
+});
+
+test('临时消息使用独立负 ID，和后端大量历史产生的正 ID 不冲突', async () => {
+  const { store, emit } = fixture({ history: async () => [{ id: 1000000, role: 'assistant', content: '旧回复', created_at: 100 }] });
+  await store.start();
+  await store.load('claude');
+  user(emit, 'claude', '新请求');
+  emit('ai-finished', { session_id: 'claude', text: '新回复' });
+  const ids = store.peek('claude').messages.map(m => m.id);
+  assert.equal(ids[0], 1000000);
+  assert.ok(ids.slice(1).every(id => id < 0));
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test('相同正文的本地临时消息不能抢占后面已知数据库 ID 的精确匹配', () => {
+  const { mergeSessionHistory } = load('src/services/sessionHistory.ts');
+  const now = Date.now();
+  const temporary = { id: -1, role: 'assistant', content: '完成', timestamp: now - 1000, thinking: '本地独有' };
+  const saved = { id: 22, role: 'assistant', content: '完成', timestamp: now };
+  const localSaved = { ...saved, thinking: '已保存轨迹' };
+  const merged = mergeSessionHistory([saved], [temporary, localSaved]);
+  assert.deepEqual(plain(merged.map(m => m.id)), [-1, 22]);
+  assert.equal(merged[0].thinking, '本地独有');
+  assert.equal(merged[1].thinking, '已保存轨迹');
 });

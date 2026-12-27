@@ -51,14 +51,15 @@ function newTurn(): SessionTurn {
   };
 }
 
-let nextLocalMessageId = 1_000_000;
+// 数据库 chat_history 使用正整数自增 ID，本地临时消息使用负数，永不冲突。
+let nextLocalMessageId = -1;
 let presentationStorage: Storage | undefined;
 try { presentationStorage = globalThis.localStorage; } catch { /* ignore */ }
 
 function historyToMessage(item: any, sessionId: string): Message {
   const timestamp = typeof item?.created_at === "number" ? item.created_at : Date.now();
   const message: Message = {
-    id: typeof item?.id === "number" ? item.id : nextLocalMessageId++,
+    id: typeof item?.id === "number" ? item.id : nextLocalMessageId--,
     role: item?.role === "assistant" ? "assistant" : item?.role === "system" ? "system" : "user",
     content: item?.content || "",
     thinking: item?.thinking || undefined,
@@ -177,7 +178,7 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
     const session = sessions.find(sessionId);
     if (!session) return;
     runtime.messages.push({
-      id: nextLocalMessageId++,
+      id: nextLocalMessageId--,
       role: "user",
       content: content || (quote ? "（引用消息）" : "(已发送文件)"),
       files: files.length ? attachmentTags(files) : undefined,
@@ -240,7 +241,7 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
     const last = runtime.messages[runtime.messages.length - 1];
     if (!(last?.role === "assistant" && last.content === content && last.session_id === sessionId)) {
       const message: Message = {
-        id: nextLocalMessageId++,
+        id: nextLocalMessageId--,
         role: "assistant",
         content,
         thinking: options.thinking || turn.thinking || undefined,
@@ -419,7 +420,7 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
           ? useOrchestrationStore().buildRunActivity(payload.orchestration_run_id, payload.content)
           : [];
       const message: Message = {
-        id: nextLocalMessageId++,
+        id: nextLocalMessageId--,
         role,
         content: payload.content,
         thinking: payload.thinking || undefined,
@@ -479,7 +480,7 @@ export const useSessionRuntimeStore = defineStore("sessionRuntime", () => {
       if (!runtime || runtime.collaborationTurns.has(payload.turn_id)) return;
       runtime.collaborationTurns.add(payload.turn_id);
       const message: Message = {
-        id: nextLocalMessageId++,
+        id: nextLocalMessageId--,
         role: "assistant",
         content: payload.text,
         thinking: payload.thinking || undefined,
